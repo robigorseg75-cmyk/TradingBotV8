@@ -14,18 +14,14 @@ from pybit.unified_trading import HTTP
 # ============================================================
 # COINSENTRA TRADING BRAIN V16.7
 # BYBIT | RENDER | LOCAL JSON | PAPER TRADING
-# CORRECTED WILDER INDICATORS | 5M RSI + 15M TREND
+# CORRECTED WILDER INDICATORS | 5M ONLY
 # ============================================================
 
 VERSION = "16.7"
 
 SYMBOLS = [
-    "ETHUSDT",
-    "XRPUSDT",
-    "SOLUSDT",
-    "SUIUSDT",
-    "ADAUSDT",
-    "NEARUSDT"
+    "ETHUSDT", "XRPUSDT", "SOLUSDT",
+    "SUIUSDT", "ADAUSDT", "NEARUSDT"
 ]
 
 CATEGORY = "linear"
@@ -39,10 +35,8 @@ MAX_EQUITY_EXPOSURE = 0.10
 
 SCAN_SECONDS = 30
 ENTRY_SCORE = 55
-RSI_INTERVAL = "5"
-TREND_INTERVAL = "15"
+CANDLE_INTERVAL = "5"
 
-# Requested RSI entry ranges
 LONG_RSI_MIN = 50
 LONG_RSI_MAX = 75
 SHORT_RSI_MIN = 25
@@ -56,16 +50,9 @@ PAPER_TRADING = True
 MAX_HISTORY = 500
 
 LEARNING_FEATURES = [
-    "trend_fast",
-    "trend_slow",
-    "rsi",
-    "macd",
-    "volume",
-    "orderbook",
-    "confirmation",
-    "higher_timeframe",
-    "adx",
-    "funding",
+    "trend_fast", "trend_slow", "rsi", "macd",
+    "volume", "orderbook", "confirmation",
+    "higher_timeframe", "adx", "funding",
     "open_interest"
 ]
 
@@ -89,7 +76,7 @@ BYBIT_API_KEY = os.environ.get("BYBIT_API_KEY", "")
 BYBIT_API_SECRET = os.environ.get("BYBIT_API_SECRET", "")
 
 # ============================================================
-# LOGGING
+# LOGGING / APP
 # ============================================================
 
 logging.basicConfig(
@@ -98,11 +85,6 @@ logging.basicConfig(
 )
 
 log = logging.getLogger("CoinSentra")
-
-# ============================================================
-# APP
-# ============================================================
-
 app = Flask(__name__)
 
 lock = threading.RLock()
@@ -113,11 +95,7 @@ worker_started = False
 # BYBIT
 # ============================================================
 
-public_api = HTTP(
-    testnet=False,
-    timeout=15
-)
-
+public_api = HTTP(testnet=False, timeout=15)
 private_api = None
 
 if BYBIT_API_KEY and BYBIT_API_SECRET:
@@ -158,12 +136,9 @@ def check_bybit_result(result):
         raise RuntimeError("Invalid Bybit response")
 
     if result.get("retCode", 0) != 0:
-        raise RuntimeError(
-            result.get("retMsg", "Bybit API error")
-        )
+        raise RuntimeError(result.get("retMsg", "Bybit API error"))
 
     return result
-
 
 # ============================================================
 # LEARNING STATE
@@ -183,7 +158,6 @@ def default_learning():
         "processed_ids": [],
         "weights": default_weights()
     }
-
 
 # ============================================================
 # STATE
@@ -208,10 +182,6 @@ state = {
 }
 
 
-# ============================================================
-# STATE SNAPSHOT
-# ============================================================
-
 def state_snapshot():
     with lock:
         snapshot = {
@@ -231,18 +201,16 @@ def state_snapshot():
             "version": VERSION,
             "learning": state["learning"]
         }
-
         return json.loads(json.dumps(snapshot, allow_nan=False))
 
 
 # ============================================================
-# SAVE STATE - LOCAL JSON ONLY
+# SAVE STATE - LOCAL JSON
 # ============================================================
 
 def save_state():
     try:
         snapshot = state_snapshot()
-
         os.makedirs(DATA_DIR, exist_ok=True)
 
         temporary = STATE_FILE + ".tmp"
@@ -258,7 +226,6 @@ def save_state():
             os.fsync(file.fileno())
 
         os.replace(temporary, STATE_FILE)
-
         return True
 
     except Exception:
@@ -296,8 +263,7 @@ def load_state():
 
     with lock:
         state["balance"] = number(
-            loaded.get("balance"),
-            START_BALANCE
+            loaded.get("balance"), START_BALANCE
         )
 
         state["positions"] = [
@@ -312,27 +278,20 @@ def load_state():
 
         state["daily_pnl"] = number(loaded.get("daily_pnl"))
         state["daily_date"] = loaded.get(
-            "daily_date",
-            str(date.today())
+            "daily_date", str(date.today())
         )
-
         state["running"] = bool(loaded.get("running", True))
         state["last_scan"] = loaded.get("last_scan")
         state["last_error"] = loaded.get("last_error")
-
         state["private_status"] = loaded.get(
-            "private_status",
-            "NOT CONFIGURED"
+            "private_status", "NOT CONFIGURED"
         )
-
         state["account_balance"] = loaded.get("account_balance")
 
         symbols = loaded.get("symbols", {})
         state["symbols"] = symbols if isinstance(symbols, dict) else {}
 
-        state["scan_count"] = int(
-            number(loaded.get("scan_count"))
-        )
+        state["scan_count"] = int(number(loaded.get("scan_count")))
 
         closed = loaded.get("last_closed_by_symbol", {})
         state["last_closed_by_symbol"] = (
@@ -342,7 +301,6 @@ def load_state():
         state["version"] = VERSION
 
         learning = loaded.get("learning", default_learning())
-
         if not isinstance(learning, dict):
             learning = default_learning()
 
@@ -381,8 +339,7 @@ def load_state():
             position["quantity"] = number(position.get("quantity"))
             position["margin"] = number(position.get("margin"))
             position["leverage"] = number(
-                position.get("leverage"),
-                LEVERAGE
+                position.get("leverage"), LEVERAGE
             )
             position["unrealized_pnl"] = number(
                 position.get("unrealized_pnl")
@@ -449,7 +406,7 @@ def reset_daily():
 
 
 # ============================================================
-# LEARNING WEIGHTS
+# LEARNING
 # ============================================================
 
 def get_learning_weights():
@@ -459,16 +416,11 @@ def get_learning_weights():
 
 def learning_snapshot_for_side(features, side):
     direction = 1 if side == "LONG" else -1
-
     return {
         name: number(features.get(name)) * direction
         for name in LEARNING_FEATURES
     }
 
-
-# ============================================================
-# TRADE NORMALIZATION
-# ============================================================
 
 def clean_trade(trade):
     if not isinstance(trade, dict):
@@ -477,9 +429,7 @@ def clean_trade(trade):
     if trade.get("status") != "COMPLETED":
         return None
 
-    required = ["entry", "exit", "quantity", "pnl"]
-
-    for key in required:
+    for key in ("entry", "exit", "quantity", "pnl"):
         if key not in trade:
             return None
 
@@ -491,14 +441,12 @@ def clean_trade(trade):
         return None
 
     result = dict(trade)
-
     result["entry"] = entry
     result["exit"] = exit_price
     result["quantity"] = quantity
     result["pnl"] = number(trade.get("pnl"))
     result["net_pnl"] = number(
-        trade.get("net_pnl"),
-        result["pnl"]
+        trade.get("net_pnl"), result["pnl"]
     )
     result["gross_pnl"] = number(trade.get("gross_pnl"))
     result["fees"] = number(trade.get("fees"))
@@ -506,17 +454,11 @@ def clean_trade(trade):
         trade.get("trade_id") or uuid.uuid4().hex
     )
     result["status"] = "COMPLETED"
-
     return result
 
 
-# ============================================================
-# ADAPTIVE LEARNING
-# ============================================================
-
 def update_learning(trade):
     trade = clean_trade(trade)
-
     if trade is None:
         return
 
@@ -536,7 +478,6 @@ def update_learning(trade):
 
         for name in LEARNING_FEATURES:
             value = number(snapshot.get(name))
-
             if value == 0:
                 continue
 
@@ -567,7 +508,7 @@ def recover_learning():
 
 
 # ============================================================
-# MARKET DATA
+# MARKET DATA - BYBIT
 # ============================================================
 
 def get_price(symbol):
@@ -579,19 +520,17 @@ def get_price(symbol):
     )
 
     data = result.get("result", {}).get("list", [])
-
     if not data:
         raise RuntimeError("No ticker returned")
 
     price_value = number(data[0].get("lastPrice"))
-
     if price_value <= 0:
         raise RuntimeError("Invalid price")
 
     return price_value
 
 
-def get_candles(symbol, interval, limit=200):
+def get_candles(symbol, interval=CANDLE_INTERVAL, limit=200):
     result = check_bybit_result(
         public_api.get_kline(
             category=CATEGORY,
@@ -623,14 +562,11 @@ def get_candles(symbol, interval, limit=200):
         ):
             candles.append(candle)
 
-    if len(candles) < 61:
-        raise RuntimeError("Insufficient completed candles")
-
-    # Bybit includes the currently forming candle.
+    # Bybit returns the newest candle, which may still be forming.
     completed = candles[:-1]
 
     if len(completed) < 60:
-        raise RuntimeError("Insufficient completed candles")
+        raise RuntimeError("Insufficient completed 5-minute candles")
 
     return completed
 
@@ -651,7 +587,6 @@ def get_orderbook(symbol):
 
         bid_volume = sum(number(x[1]) for x in bids)
         ask_volume = sum(number(x[1]) for x in asks)
-
         total = bid_volume + ask_volume
 
         if total <= 0:
@@ -674,7 +609,6 @@ def get_funding(symbol):
         )
 
         data = result.get("result", {}).get("list", [])
-
         if data:
             return number(data[0].get("fundingRate"))
 
@@ -713,29 +647,23 @@ def get_open_interest(symbol):
 
 
 # ============================================================
-# INDICATORS - STANDARD EMA / WILDER RSI / WILDER ATR / ADX
+# INDICATORS
 # ============================================================
 
 def ema_series(values, period):
-    """
-    EMA seeded with the SMA of the first period values.
-    Returns a list aligned to the input. Leading values are None.
-    """
+    """SMA-seeded EMA, aligned to the input series."""
     if period <= 0 or len(values) < period:
         return [None] * len(values)
 
     output = [None] * len(values)
-
-    seed = sum(float(x) for x in values[:period]) / period
-    output[period - 1] = seed
+    previous = sum(float(x) for x in values[:period]) / period
+    output[period - 1] = previous
 
     multiplier = 2.0 / (period + 1.0)
-    previous = seed
 
     for i in range(period, len(values)):
-        current = float(values[i])
         previous = (
-            current * multiplier
+            float(values[i]) * multiplier
             + previous * (1.0 - multiplier)
         )
         output[i] = previous
@@ -746,17 +674,11 @@ def ema_series(values, period):
 def ema(values, period):
     if len(values) < period:
         return 0.0
-
-    series = ema_series(values, period)
-    return number(series[-1])
+    return number(ema_series(values, period)[-1])
 
 
 def rsi(values, period=14):
-    """
-    Wilder RSI:
-    Initial average gain/loss is an SMA.
-    Later values use Wilder smoothing.
-    """
+    """Wilder RSI with an SMA seed and Wilder smoothing."""
     if len(values) < period + 1:
         return 50.0
 
@@ -780,18 +702,18 @@ def rsi(values, period=14):
             avg_loss * (period - 1) + losses[i]
         ) / period
 
-    if avg_loss <= 0:
-        return 100.0 if avg_gain > 0 else 50.0
+    if avg_loss <= 1e-14:
+        return 100.0 if avg_gain > 1e-14 else 50.0
+
+    if avg_gain <= 1e-14:
+        return 0.0
 
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
 
 def macd_details(values):
-    """
-    MACD 12/26/9.
-    Returns MACD line, signal line and histogram.
-    """
+    """MACD 12/26/9 with an SMA-seeded EMA signal line."""
     if len(values) < 35:
         return 0.0, 0.0, 0.0
 
@@ -799,7 +721,6 @@ def macd_details(values):
     slow = ema_series(values, 26)
 
     macd_values = []
-
     for i in range(len(values)):
         if fast[i] is not None and slow[i] is not None:
             macd_values.append(fast[i] - slow[i])
@@ -811,14 +732,11 @@ def macd_details(values):
 
     line = number(macd_values[-1])
     signal_line = number(signal_values[-1])
-    histogram = line - signal_line
-
-    return line, signal_line, histogram
+    return line, signal_line, line - signal_line
 
 
 def macd(values):
-    line, signal_line, histogram = macd_details(values)
-    return line
+    return macd_details(values)[0]
 
 
 def bollinger(values, period=20, multiplier=2):
@@ -842,25 +760,29 @@ def bollinger(values, period=20, multiplier=2):
 
 
 def true_ranges(candles):
-    ranges = []
+    """True range includes the first candle's high-low range."""
+    if not candles:
+        return []
+
+    ranges = [
+        max(0.0, candles[0]["high"] - candles[0]["low"])
+    ]
 
     for i in range(1, len(candles)):
         current = candles[i]
         previous = candles[i - 1]
 
-        tr = max(
+        ranges.append(max(
             current["high"] - current["low"],
             abs(current["high"] - previous["close"]),
             abs(current["low"] - previous["close"])
-        )
-
-        ranges.append(tr)
+        ))
 
     return ranges
 
 
 def wilder_average(values, period):
-    if len(values) < period:
+    if period <= 0 or len(values) < period:
         return 0.0
 
     average = sum(values[:period]) / period
@@ -874,9 +796,7 @@ def wilder_average(values, period):
 
 
 def atr(candles, period=14):
-    """
-    Wilder ATR using true range and Wilder smoothing.
-    """
+    """Wilder ATR: SMA seed followed by Wilder smoothing."""
     ranges = true_ranges(candles)
 
     if len(ranges) < period:
@@ -886,13 +806,7 @@ def atr(candles, period=14):
 
 
 def adx_approx(candles, period=14):
-    """
-    Wilder ADX:
-    - Directional movement
-    - Wilder-smoothed TR and directional movement
-    - DI and DX
-    - Wilder-smoothed ADX
-    """
+    """Standard Wilder ADX with correctly seeded DI, DX and ADX."""
     if len(candles) < (period * 2 + 1):
         return 0.0
 
@@ -907,27 +821,18 @@ def adx_approx(candles, period=14):
         up_move = current["high"] - previous["high"]
         down_move = previous["low"] - current["low"]
 
-        plus = (
-            up_move
-            if up_move > down_move and up_move > 0
-            else 0.0
+        plus_dm.append(
+            up_move if up_move > down_move and up_move > 0 else 0.0
+        )
+        minus_dm.append(
+            down_move if down_move > up_move and down_move > 0 else 0.0
         )
 
-        minus = (
-            down_move
-            if down_move > up_move and down_move > 0
-            else 0.0
-        )
-
-        tr = max(
+        tr_values.append(max(
             current["high"] - current["low"],
             abs(current["high"] - previous["close"]),
             abs(current["low"] - previous["close"])
-        )
-
-        tr_values.append(tr)
-        plus_dm.append(plus)
-        minus_dm.append(minus)
+        ))
 
     if len(tr_values) < period * 2:
         return 0.0
@@ -938,47 +843,59 @@ def adx_approx(candles, period=14):
 
     dx_values = []
 
-    for i in range(period, len(tr_values)):
-        smoothed_tr = (
-            smoothed_tr
-            - smoothed_tr / period
-            + tr_values[i]
-        )
+    def calculate_dx(tr, plus, minus):
+        if tr <= 1e-14:
+            return 0.0
 
-        smoothed_plus = (
-            smoothed_plus
-            - smoothed_plus / period
-            + plus_dm[i]
-        )
-
-        smoothed_minus = (
-            smoothed_minus
-            - smoothed_minus / period
-            + minus_dm[i]
-        )
-
-        if smoothed_tr <= 0:
-            dx_values.append(0.0)
-            continue
-
-        plus_di = 100.0 * smoothed_plus / smoothed_tr
-        minus_di = 100.0 * smoothed_minus / smoothed_tr
-
+        plus_di = 100.0 * plus / tr
+        minus_di = 100.0 * minus / tr
         denominator = plus_di + minus_di
 
-        if denominator <= 0:
-            dx_values.append(0.0)
-        else:
-            dx_values.append(
-                100.0
-                * abs(plus_di - minus_di)
-                / denominator
+        if denominator <= 1e-14:
+            return 0.0
+
+        return 100.0 * abs(plus_di - minus_di) / denominator
+
+    # Include the initial Wilder-smoothed DI calculation.
+    dx_values.append(
+        calculate_dx(
+            smoothed_tr,
+            smoothed_plus,
+            smoothed_minus
+        )
+    )
+
+    for i in range(period, len(tr_values)):
+        smoothed_tr = (
+            smoothed_tr - smoothed_tr / period + tr_values[i]
+        )
+        smoothed_plus = (
+            smoothed_plus - smoothed_plus / period + plus_dm[i]
+        )
+        smoothed_minus = (
+            smoothed_minus - smoothed_minus / period + minus_dm[i]
+        )
+
+        dx_values.append(
+            calculate_dx(
+                smoothed_tr,
+                smoothed_plus,
+                smoothed_minus
             )
+        )
 
     if len(dx_values) < period:
         return 0.0
 
-    return wilder_average(dx_values, period)
+    # ADX seed is the SMA of the first period DX values.
+    adx_value = sum(dx_values[:period]) / period
+
+    for value in dx_values[period:]:
+        adx_value = (
+            adx_value * (period - 1) + value
+        ) / period
+
+    return adx_value
 
 
 # ============================================================
@@ -1022,28 +939,24 @@ def detect_candlestick_patterns(candles):
     if len(candles) < 5:
         return result
 
-    c1 = candles[-1]
-    c2 = candles[-2]
-    c3 = candles[-3]
-
-    p1 = candle_parts(c1)
-    p2 = candle_parts(c2)
-    p3 = candle_parts(c3)
+    c1, c2, c3 = candles[-1], candles[-2], candles[-3]
+    p1, p2, p3 = (
+        candle_parts(c1),
+        candle_parts(c2),
+        candle_parts(c3)
+    )
 
     body1 = p1["body"]
     body2 = p2["body"]
 
-    # Bullish engulfing
     if (
-        p2["bearish"]
-        and p1["bullish"]
+        p2["bearish"] and p1["bullish"]
         and c1["open"] <= c2["close"]
         and c1["close"] >= c2["open"]
         and body1 >= body2 * 1.05
     ):
         result["bullish"].append("Bullish Engulfing")
 
-    # Hammer
     if (
         p1["lower"] >= body1 * 2
         and p1["upper"] <= body1 * 0.6
@@ -1052,28 +965,24 @@ def detect_candlestick_patterns(candles):
     ):
         result["bullish"].append("Hammer")
 
-    # Morning star
     if (
-        p3["bearish"]
-        and p3["body_ratio"] > 0.5
+        p3["bearish"] and p3["body_ratio"] > 0.5
         and p2["body_ratio"] < 0.35
         and p1["bullish"]
         and c1["close"] > (c3["open"] + c3["close"]) / 2
     ):
         result["bullish"].append("Morning Star")
 
-    # Three white soldiers
     if len(candles) >= 4:
         a, b, c, d = candles[-4:]
-
-        pb = candle_parts(b)
-        pc = candle_parts(c)
-        pd = candle_parts(d)
+        pb, pc, pd = (
+            candle_parts(b),
+            candle_parts(c),
+            candle_parts(d)
+        )
 
         if (
-            pb["bullish"]
-            and pc["bullish"]
-            and pd["bullish"]
+            pb["bullish"] and pc["bullish"] and pd["bullish"]
             and b["close"] > a["close"]
             and c["close"] > b["close"]
             and d["close"] > c["close"]
@@ -1083,17 +992,14 @@ def detect_candlestick_patterns(candles):
         ):
             result["bullish"].append("Three White Soldiers")
 
-    # Bearish engulfing
     if (
-        p2["bullish"]
-        and p1["bearish"]
+        p2["bullish"] and p1["bearish"]
         and c1["open"] >= c2["close"]
         and c1["close"] <= c2["open"]
         and body1 >= body2 * 1.05
     ):
         result["bearish"].append("Bearish Engulfing")
 
-    # Shooting star
     if (
         p1["upper"] >= body1 * 2
         and p1["lower"] <= body1 * 0.6
@@ -1102,28 +1008,24 @@ def detect_candlestick_patterns(candles):
     ):
         result["bearish"].append("Shooting Star")
 
-    # Evening star
     if (
-        p3["bullish"]
-        and p3["body_ratio"] > 0.5
+        p3["bullish"] and p3["body_ratio"] > 0.5
         and p2["body_ratio"] < 0.35
         and p1["bearish"]
         and c1["close"] < (c3["open"] + c3["close"]) / 2
     ):
         result["bearish"].append("Evening Star")
 
-    # Three black crows
     if len(candles) >= 4:
         a, b, c, d = candles[-4:]
-
-        pb = candle_parts(b)
-        pc = candle_parts(c)
-        pd = candle_parts(d)
+        pb, pc, pd = (
+            candle_parts(b),
+            candle_parts(c),
+            candle_parts(d)
+        )
 
         if (
-            pb["bearish"]
-            and pc["bearish"]
-            and pd["bearish"]
+            pb["bearish"] and pc["bearish"] and pd["bearish"]
             and c["close"] < b["close"]
             and d["close"] < c["close"]
             and pb["body_ratio"] > 0.45
@@ -1132,7 +1034,6 @@ def detect_candlestick_patterns(candles):
         ):
             result["bearish"].append("Three Black Crows")
 
-    # Neutral patterns
     if p1["body_ratio"] <= 0.10:
         result["neutral"].append("Doji")
 
@@ -1169,15 +1070,14 @@ def detect_candlestick_patterns(candles):
 
     result["display"] = (
         " | ".join(all_patterns)
-        if all_patterns
-        else "No pattern"
+        if all_patterns else "No pattern"
     )
 
     return result
 
 
 # ============================================================
-# CANDLE ANALYSIS
+# CANDLE ANALYSIS - 5 MINUTE ONLY
 # ============================================================
 
 def analyze_candles(candles):
@@ -1185,7 +1085,7 @@ def analyze_candles(candles):
     volumes = [x["volume"] for x in candles]
 
     if len(closes) < 60:
-        raise ValueError("Insufficient candles")
+        raise ValueError("Insufficient 5-minute candles")
 
     e9 = ema(closes, 9)
     e21 = ema(closes, 21)
@@ -1194,7 +1094,6 @@ def analyze_candles(candles):
     upper, middle, lower = bollinger(closes)
 
     previous_volumes = volumes[-21:-1]
-
     average_volume = (
         sum(previous_volumes) / len(previous_volumes)
         if previous_volumes else 0.0
@@ -1206,9 +1105,6 @@ def analyze_candles(candles):
     )
 
     macd_line, macd_signal, macd_histogram = macd_details(closes)
-
-    current_atr = atr(candles, 14)
-    current_adx = adx_approx(candles, 14)
 
     return {
         "price": closes[-1],
@@ -1223,19 +1119,17 @@ def analyze_candles(candles):
         "bb_middle": middle,
         "bb_lower": lower,
         "volume_ratio": volume_ratio,
-        "adx": current_adx,
-        "atr": current_atr
+        "adx": adx_approx(candles, 14),
+        "atr": atr(candles, 14)
     }
 
 
 # ============================================================
-# SIGNAL ENGINE
+# SIGNAL ENGINE - ALL INDICATORS USE 5M
 # ============================================================
 
 def calculate_signal(
     five,
-    fifteen,
-    hourly,
     imbalance,
     funding,
     oi_change,
@@ -1255,107 +1149,100 @@ def calculate_signal(
     long_score = 0.0
     short_score = 0.0
 
-    features = {
-        name: 0.0 for name in LEARNING_FEATURES
-    }
+    features = {name: 0.0 for name in LEARNING_FEATURES}
 
-    if fifteen["ema9"] > fifteen["ema21"]:
+    # 5-minute fast EMA trend
+    if five["ema9"] > five["ema21"]:
         features["trend_fast"] = 1
         long_score += 14 * weights["trend_fast"]
-
-    elif fifteen["ema9"] < fifteen["ema21"]:
+    elif five["ema9"] < five["ema21"]:
         features["trend_fast"] = -1
         short_score += 14 * weights["trend_fast"]
 
-    if fifteen["ema21"] > fifteen["ema50"]:
+    # 5-minute slow EMA trend
+    if five["ema21"] > five["ema50"]:
         features["trend_slow"] = 1
         long_score += 12 * weights["trend_slow"]
-
-    elif fifteen["ema21"] < fifteen["ema50"]:
+    elif five["ema21"] < five["ema50"]:
         features["trend_slow"] = -1
         short_score += 12 * weights["trend_slow"]
 
-    # Requested LONG RSI range: 50-75
+    # RSI entry ranges
     if LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX:
         features["rsi"] = 1
         long_score += 8 * weights["rsi"]
 
-    # Requested SHORT RSI range: 25-40
     elif SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX:
         features["rsi"] = -1
         short_score += 8 * weights["rsi"]
 
-    # MACD contributes to score but is NOT an entry requirement.
-    if fifteen["macd"] > 0:
+    # MACD contributes to score, never acts as a mandatory gate.
+    if five["macd"] > 0:
         features["macd"] = 1
         long_score += 8 * weights["macd"]
-
-    elif fifteen["macd"] < 0:
+    elif five["macd"] < 0:
         features["macd"] = -1
         short_score += 8 * weights["macd"]
 
-    if fifteen["volume_ratio"] >= 1.0:
-        if fifteen["ema9"] > fifteen["ema21"]:
+    # Volume direction uses the same 5-minute EMA trend.
+    if five["volume_ratio"] >= 1.0:
+        if five["ema9"] > five["ema21"]:
             features["volume"] = 1
             long_score += 8 * weights["volume"]
-
-        elif fifteen["ema9"] < fifteen["ema21"]:
+        elif five["ema9"] < five["ema21"]:
             features["volume"] = -1
             short_score += 8 * weights["volume"]
 
     if imbalance > 0.10:
         features["orderbook"] = 1
         long_score += 5 * weights["orderbook"]
-
     elif imbalance < -0.10:
         features["orderbook"] = -1
         short_score += 5 * weights["orderbook"]
 
-    if fifteen["ema9"] > fifteen["ema21"]:
+    # Confirmation is also derived from 5-minute candles.
+    if five["ema9"] > five["ema21"]:
         features["confirmation"] = 1
         long_score += 15 * weights["confirmation"]
-
-    elif fifteen["ema9"] < fifteen["ema21"]:
+    elif five["ema9"] < five["ema21"]:
         features["confirmation"] = -1
         short_score += 15 * weights["confirmation"]
 
+    # No higher timeframe is fetched; this feature uses 5-minute structure.
     if (
-        fifteen["ema9"] > fifteen["ema21"]
-        and fifteen["ema21"] > fifteen["ema50"]
+        five["ema9"] > five["ema21"]
+        and five["ema21"] > five["ema50"]
     ):
         features["higher_timeframe"] = 1
         long_score += 20 * weights["higher_timeframe"]
 
     elif (
-        fifteen["ema9"] < fifteen["ema21"]
-        and fifteen["ema21"] < fifteen["ema50"]
+        five["ema9"] < five["ema21"]
+        and five["ema21"] < five["ema50"]
     ):
         features["higher_timeframe"] = -1
         short_score += 20 * weights["higher_timeframe"]
 
-    if fifteen["adx"] >= 16:
-        if fifteen["ema9"] > fifteen["ema21"]:
+    if five["adx"] >= 16:
+        if five["ema9"] > five["ema21"]:
             features["adx"] = 1
             long_score += 6 * weights["adx"]
-
-        elif fifteen["ema9"] < fifteen["ema21"]:
+        elif five["ema9"] < five["ema21"]:
             features["adx"] = -1
             short_score += 6 * weights["adx"]
 
     if funding > 0.0005:
         features["funding"] = -1
         short_score += 2 * weights["funding"]
-
     elif funding < -0.0005:
         features["funding"] = 1
         long_score += 2 * weights["funding"]
 
     if oi_change > 0.2:
-        if fifteen["ema9"] > fifteen["ema21"]:
+        if five["ema9"] > five["ema21"]:
             features["open_interest"] = 1
             long_score += 2 * weights["open_interest"]
-
-        elif fifteen["ema9"] < fifteen["ema21"]:
+        elif five["ema9"] < five["ema21"]:
             features["open_interest"] = -1
             short_score += 2 * weights["open_interest"]
 
@@ -1363,36 +1250,36 @@ def calculate_signal(
 
     if candle_score > 0:
         long_score += candle_score
-
     elif candle_score < 0:
         short_score += abs(candle_score)
 
     long_score = min(100, round(long_score))
     short_score = min(100, round(short_score))
 
-    signal = "WAIT"
-
+    # Entry conditions: 5-minute trend, RSI, ADX and volume.
     long_confirmed = (
         LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX
-        and fifteen["ema9"] > fifteen["ema21"]
-        and fifteen["ema21"] > fifteen["ema50"]
-        and fifteen["adx"] >= 16
-        and fifteen["volume_ratio"] >= 1.0
+        and five["ema9"] > five["ema21"]
+        and five["ema21"] > five["ema50"]
+        and five["adx"] >= 16
+        and five["volume_ratio"] >= 1.0
     )
 
     short_confirmed = (
         SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX
-        and fifteen["ema9"] < fifteen["ema21"]
-        and fifteen["ema21"] < fifteen["ema50"]
-        and fifteen["adx"] >= 16
-        and fifteen["volume_ratio"] >= 1.0
+        and five["ema9"] < five["ema21"]
+        and five["ema21"] < five["ema50"]
+        and five["adx"] >= 16
+        and five["volume_ratio"] >= 1.0
     )
+
+    signal = "WAIT"
 
     if (
         long_score >= ENTRY_SCORE
         and long_score - short_score >= 12
         and long_confirmed
-        and fifteen["price"] > fifteen["ema21"]
+        and five["price"] > five["ema21"]
     ):
         signal = "LONG"
 
@@ -1400,7 +1287,7 @@ def calculate_signal(
         short_score >= ENTRY_SCORE
         and short_score - long_score >= 12
         and short_confirmed
-        and fifteen["price"] < fifteen["ema21"]
+        and five["price"] < five["ema21"]
     ):
         signal = "SHORT"
 
@@ -1430,14 +1317,12 @@ def position_gross_pnl(position, price):
     entry = number(position.get("entry"))
     quantity = number(position.get("quantity"))
     direction = 1 if position.get("side") == "LONG" else -1
-
     return (price - entry) * quantity * direction
 
 
 def position_fees(position, price):
     entry = number(position.get("entry"))
     quantity = number(position.get("quantity"))
-
     return (
         entry * quantity * FEE_RATE
         + price * quantity * FEE_RATE
@@ -1445,9 +1330,8 @@ def position_fees(position, price):
 
 
 def position_net_pnl(position, price):
-    return (
-        position_gross_pnl(position, price)
-        - position_fees(position, price)
+    return position_gross_pnl(position, price) - position_fees(
+        position, price
     )
 
 
@@ -1457,13 +1341,10 @@ def account_totals():
         positions = [dict(p) for p in state["positions"]]
 
     unrealized = sum(
-        number(p.get("unrealized_pnl"))
-        for p in positions
+        number(p.get("unrealized_pnl")) for p in positions
     )
-
     used_margin = sum(
-        number(p.get("margin"))
-        for p in positions
+        number(p.get("margin")) for p in positions
     )
 
     return {
@@ -1512,8 +1393,6 @@ def open_paper_position(
     if symbol_in_cooldown(symbol):
         return False
 
-    position = None
-
     with lock:
         if not state["running"]:
             return False
@@ -1521,10 +1400,7 @@ def open_paper_position(
         if len(state["positions"]) >= MAX_POSITIONS:
             return False
 
-        if any(
-            p.get("symbol") == symbol
-            for p in state["positions"]
-        ):
+        if any(p.get("symbol") == symbol for p in state["positions"]):
             return False
 
         if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
@@ -1532,68 +1408,47 @@ def open_paper_position(
             return False
 
         balance = number(state["balance"])
-
         if balance <= 0:
             return False
 
         used_margin = sum(
-            number(p.get("margin"))
-            for p in state["positions"]
+            number(p.get("margin")) for p in state["positions"]
         )
 
-        available_balance = max(
-            0.0,
-            balance - used_margin
-        )
-
+        available_balance = max(0.0, balance - used_margin)
         if available_balance <= 0:
             return False
 
         stop_distance = price * STOP_LOSS_PERCENT
-
-        risk_amount = min(
-            RISK_PER_TRADE,
-            balance * 0.005
-        )
+        risk_amount = min(RISK_PER_TRADE, balance * 0.005)
 
         quantity = risk_amount / stop_distance
-
         minimum_quantity = MIN_TRADE_NOTIONAL / price
         quantity = max(quantity, minimum_quantity)
 
         max_notional = balance * MAX_EQUITY_EXPOSURE
         affordable_notional = available_balance * LEVERAGE
-
-        max_notional = min(
-            max_notional,
-            affordable_notional
-        )
+        max_notional = min(max_notional, affordable_notional)
 
         if max_notional < MIN_TRADE_NOTIONAL:
             return False
 
-        quantity = min(
-            quantity,
-            max_notional / price
-        )
+        quantity = min(quantity, max_notional / price)
 
         if quantity <= 0:
             return False
 
         notional = quantity * price
-
         if notional < MIN_TRADE_NOTIONAL:
             return False
 
         margin = notional / LEVERAGE
-
         if margin > available_balance:
             return False
 
         if side == "LONG":
             stop_price = price * (1 - STOP_LOSS_PERCENT)
             target_price = price * (1 + TAKE_PROFIT_PERCENT)
-
         else:
             stop_price = price * (1 + STOP_LOSS_PERCENT)
             target_price = price * (1 - TAKE_PROFIT_PERCENT)
@@ -1612,17 +1467,14 @@ def open_paper_position(
             "stop_loss": stop_price,
             "stop_distance": stop_distance,
             "risk_amount": quantity * stop_distance,
-            "reward_risk": (
-                TAKE_PROFIT_PERCENT / STOP_LOSS_PERCENT
-            ),
+            "reward_risk": TAKE_PROFIT_PERCENT / STOP_LOSS_PERCENT,
             "opened": now_text(),
             "unrealized_pnl": 0.0,
             "gross_unrealized_pnl": 0.0,
             "entry_fee": notional * FEE_RATE,
             "fee_rate": FEE_RATE,
             "feature_snapshot": learning_snapshot_for_side(
-                features or {},
-                side
+                features or {}, side
             )
         }
 
@@ -1640,13 +1492,7 @@ def open_paper_position(
 
     log.info(
         "PAPER OPEN | %s | %s | Entry %.8f | SL %.8f | TP %.8f | Notional %.2f | Margin %.2f",
-        side,
-        symbol,
-        price,
-        stop_price,
-        target_price,
-        notional,
-        margin
+        side, symbol, price, stop_price, target_price, notional, margin
     )
 
     return True
@@ -1661,7 +1507,6 @@ def close_paper_position(position, price, reason):
         return False
 
     trade_id = position.get("trade_id")
-
     if not trade_id or price <= 0:
         return False
 
@@ -1709,13 +1554,9 @@ def close_paper_position(position, price, reason):
             "exit": price,
             "quantity": quantity,
             "notional": number(
-                live.get("notional"),
-                entry * quantity
+                live.get("notional"), entry * quantity
             ),
-            "leverage": number(
-                live.get("leverage"),
-                LEVERAGE
-            ),
+            "leverage": number(live.get("leverage"), LEVERAGE),
             "margin": number(live.get("margin")),
             "gross_pnl": round(gross, 6),
             "fees": round(fees, 6),
@@ -1742,7 +1583,6 @@ def close_paper_position(position, price, reason):
 
         state["history"].insert(0, trade)
         state["history"] = state["history"][:MAX_HISTORY]
-
         state["balance"] += net
         state["daily_pnl"] += net
 
@@ -1776,10 +1616,7 @@ def close_paper_position(position, price, reason):
 
     log.info(
         "PAPER CLOSED | %s | %s | Net PNL %.4f | %s",
-        trade["side"],
-        trade["symbol"],
-        net,
-        reason
+        trade["side"], trade["symbol"], net, reason
     )
 
     return True
@@ -1791,9 +1628,7 @@ def close_paper_position(position, price, reason):
 
 def monitor_positions():
     with lock:
-        positions = [
-            dict(p) for p in state["positions"]
-        ]
+        positions = [dict(p) for p in state["positions"]]
 
     changed = False
 
@@ -1804,8 +1639,7 @@ def monitor_positions():
             side = position.get("side")
 
             if (
-                entry <= 0
-                or quantity <= 0
+                entry <= 0 or quantity <= 0
                 or side not in ("LONG", "SHORT")
             ):
                 continue
@@ -1817,7 +1651,6 @@ def monitor_positions():
                 continue
 
             price = get_price(position["symbol"])
-
             net = position_net_pnl(position, price)
             gross = position_gross_pnl(position, price)
 
@@ -1833,33 +1666,14 @@ def monitor_positions():
 
             if side == "LONG":
                 if price <= stop_price:
-                    close_paper_position(
-                        position,
-                        price,
-                        "STOP LOSS"
-                    )
-
+                    close_paper_position(position, price, "STOP LOSS")
                 elif price >= target_price:
-                    close_paper_position(
-                        position,
-                        price,
-                        "TAKE PROFIT"
-                    )
-
+                    close_paper_position(position, price, "TAKE PROFIT")
             else:
                 if price >= stop_price:
-                    close_paper_position(
-                        position,
-                        price,
-                        "STOP LOSS"
-                    )
-
+                    close_paper_position(position, price, "STOP LOSS")
                 elif price <= target_price:
-                    close_paper_position(
-                        position,
-                        price,
-                        "TAKE PROFIT"
-                    )
+                    close_paper_position(position, price, "TAKE PROFIT")
 
         except Exception:
             log.exception(
@@ -1878,20 +1692,15 @@ def monitor_positions():
 def risk_check():
     with lock:
         realized = number(state["daily_pnl"])
-
         unrealized = sum(
             number(p.get("unrealized_pnl"))
             for p in state["positions"]
         )
-
         total = realized + unrealized
 
         if total <= -DAILY_LOSS_LIMIT:
             state["running"] = False
-            log.warning(
-                "DAILY LOSS LIMIT REACHED | %.4f",
-                total
-            )
+            log.warning("DAILY LOSS LIMIT REACHED | %.4f", total)
             return False
 
     return True
@@ -1932,45 +1741,34 @@ def check_private_account():
                 number(wallet.get("walletBalance"))
                 if wallet else 0.0
             )
-
             state["private_status"] = "CONNECTED - READ ONLY"
 
     except Exception:
         with lock:
             state["private_status"] = "CONNECTION FAILED"
-
         log.exception("Private account check failed")
 
     save_state()
 
 
 # ============================================================
-# SCANNER
+# SCANNER - 5M ONLY
 # ============================================================
 
 def scan_symbol(symbol):
     five_candles = get_candles(
         symbol,
-        RSI_INTERVAL,
+        CANDLE_INTERVAL,
         200
     )
 
     five = analyze_candles(five_candles)
 
-    fifteen_candles = get_candles(
-        symbol,
-        TREND_INTERVAL,
-        200
-    )
+    # Use live ticker for entry and displayed current price.
+    live_price = get_price(symbol)
+    five["price"] = live_price
 
-    fifteen = analyze_candles(fifteen_candles)
-
-    # Live ticker price is separate from the last closed candle.
-    fifteen["price"] = get_price(symbol)
-
-    candle_patterns = detect_candlestick_patterns(
-        five_candles
-    )
+    candle_patterns = detect_candlestick_patterns(five_candles)
 
     imbalance = get_orderbook(symbol)
     funding = get_funding(symbol)
@@ -1978,8 +1776,6 @@ def scan_symbol(symbol):
 
     signal = calculate_signal(
         five,
-        fifteen,
-        fifteen,
         imbalance,
         funding,
         oi_change,
@@ -1989,35 +1785,36 @@ def scan_symbol(symbol):
     trend = (
         "BULLISH"
         if (
-            fifteen["ema9"] > fifteen["ema21"]
-            and fifteen["ema21"] > fifteen["ema50"]
+            five["ema9"] > five["ema21"]
+            and five["ema21"] > five["ema50"]
         )
         else "BEARISH"
         if (
-            fifteen["ema9"] < fifteen["ema21"]
-            and fifteen["ema21"] < fifteen["ema50"]
+            five["ema9"] < five["ema21"]
+            and five["ema21"] < five["ema50"]
         )
         else "MIXED"
     )
 
     data = {
         "symbol": symbol,
-        "price": fifteen["price"],
+        "price": live_price,
+        "timeframe": "5m",
         "rsi": round(five["rsi"], 2),
         "rsi_5m": round(five["rsi"], 2),
-        "rsi_15m": round(fifteen["rsi"], 2),
-        "macd": round(fifteen["macd"], 8),
-        "macd_signal": round(fifteen["macd_signal"], 8),
-        "macd_histogram": round(fifteen["macd_histogram"], 8),
-        "adx": round(fifteen["adx"], 2),
-        "atr": round(fifteen["atr"], 8),
-        "ema9": round(fifteen["ema9"], 8),
-        "ema21": round(fifteen["ema21"], 8),
-        "ema50": round(fifteen["ema50"], 8),
-        "volume_ratio": round(fifteen["volume_ratio"], 2),
+        "macd": round(five["macd"], 8),
+        "macd_signal": round(five["macd_signal"], 8),
+        "macd_histogram": round(five["macd_histogram"], 8),
+        "adx": round(five["adx"], 2),
+        "atr": round(five["atr"], 8),
+        "ema9": round(five["ema9"], 8),
+        "ema21": round(five["ema21"], 8),
+        "ema50": round(five["ema50"], 8),
+        "volume_ratio": round(five["volume_ratio"], 2),
         "orderbook_imbalance": round(imbalance, 3),
         "funding": funding,
         "oi_change": round(oi_change, 3),
+        "trend_5m": trend,
         "trend_15m": trend,
         "hourly_trend": trend,
         **signal,
@@ -2036,9 +1833,9 @@ def scan_symbol(symbol):
         open_paper_position(
             symbol,
             signal["signal"],
-            fifteen["price"],
+            live_price,
             signal["features"],
-            fifteen["atr"]
+            five["atr"]
         )
 
     return data
@@ -2049,8 +1846,7 @@ def scan_symbol(symbol):
 # ============================================================
 
 def background_worker():
-    log.info("CoinSentra V16.7 JSON worker started")
-
+    log.info("CoinSentra V16.7 JSON 5M worker started")
     last_private_check = 0.0
 
     while True:
@@ -2065,19 +1861,14 @@ def background_worker():
                     scan_symbol(symbol)
 
                 except Exception as error:
-                    log.exception(
-                        "Scan failed for %s",
-                        symbol
-                    )
+                    log.exception("Scan failed for %s", symbol)
 
                     with lock:
                         existing = dict(
                             state["symbols"].get(symbol, {})
                         )
-
                         existing["symbol"] = symbol
                         existing["data_error"] = str(error)[:180]
-
                         state["symbols"][symbol] = existing
 
             risk_check()
@@ -2102,10 +1893,7 @@ def background_worker():
             last_private_check = time.time()
 
         elapsed = time.time() - cycle_start
-
-        time.sleep(
-            max(1, SCAN_SECONDS - elapsed)
-        )
+        time.sleep(max(1, SCAN_SECONDS - elapsed))
 
 
 def start_worker_once():
@@ -2120,7 +1908,6 @@ def start_worker_once():
             name="CoinSentraV16Worker",
             daemon=True
         )
-
         thread.start()
         worker_started = True
 
@@ -2137,11 +1924,7 @@ def trade_statistics():
             if clean_trade(t)
         ]
 
-    pnls = [
-        number(t.get("pnl"))
-        for t in trades
-    ]
-
+    pnls = [number(t.get("pnl")) for t in trades]
     wins_list = [p for p in pnls if p > 0]
     losses_list = [p for p in pnls if p < 0]
 
@@ -2150,10 +1933,7 @@ def trade_statistics():
     count = len(pnls)
 
     realized = sum(pnls)
-    fees = sum(
-        number(t.get("fees"))
-        for t in trades
-    )
+    fees = sum(number(t.get("fees")) for t in trades)
 
     gross_wins = sum(wins_list)
     gross_losses = abs(sum(losses_list))
@@ -2164,49 +1944,31 @@ def trade_statistics():
         else (gross_wins if gross_wins else 0)
     )
 
-    average_win = (
-        gross_wins / wins
-        if wins else 0
-    )
-
-    average_loss = (
-        gross_losses / losses
-        if losses else 0
-    )
+    average_win = gross_wins / wins if wins else 0
+    average_loss = gross_losses / losses if losses else 0
 
     chronological = list(reversed(pnls))
-
     running_equity = START_BALANCE
     peak_equity = START_BALANCE
     max_drawdown = 0.0
 
     for pnl in chronological:
         running_equity += pnl
-        peak_equity = max(
-            peak_equity,
-            running_equity
-        )
+        peak_equity = max(peak_equity, running_equity)
 
         if peak_equity > 0:
             drawdown = (
                 (peak_equity - running_equity)
                 / peak_equity * 100
             )
-
-            max_drawdown = max(
-                max_drawdown,
-                drawdown
-            )
+            max_drawdown = max(max_drawdown, drawdown)
 
     return {
         "completed_count": count,
         "wins": wins,
         "losses": losses,
         "breakeven": count - wins - losses,
-        "win_rate": round(
-            wins / count * 100,
-            2
-        ) if count else 0,
+        "win_rate": round(wins / count * 100, 2) if count else 0,
         "history_realized_pnl": round(realized, 4),
         "total_fees": round(fees, 4),
         "profit_factor": round(profit_factor, 3),
@@ -2272,7 +2034,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.7 | BYBIT | PAPER MODE ONLY | 5M RSI + 15M TREND + CANDLE PATTERNS | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.7 | BYBIT | PAPER MODE ONLY | 5M INDICATORS + CANDLE PATTERNS | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Realized Balance<div class="big" id="balance">$10,000</div></div>
@@ -2331,14 +2093,14 @@ th{color:#9bb0ce}
 <div id="scanner" class="small">WAITING FOR MARKET DATA</div>
 <div class="scroll">
 <table>
-<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>15M TREND</th></tr></thead>
+<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>5M TREND</th></tr></thead>
 <tbody id="markets"></tbody>
 </table>
 </div>
 </div>
 
 <div class="card">
-<h2>INDICATORS (5M RSI / 15M TREND / CANDLE PATTERNS)</h2>
+<h2>INDICATORS (5M ONLY)</h2>
 <div id="indicators" class="small">Waiting for market data...</div>
 </div>
 
@@ -2365,7 +2127,7 @@ th{color:#9bb0ce}
 
 <div class="card small">
 Version 16.7 | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
-LONG RSI 50-75 | SHORT RSI 25-40<br>
+5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-40<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
 Maximum 3 positions | Minimum $60 notional<br>
 Stop loss 1.4% | Take profit 1.7%<br>
@@ -2378,13 +2140,10 @@ Last error: <span id="error">None</span>
 <script>
 async function control(action){
  const message=document.getElementById('control');
-
  if(action==='stop'){
   if(!confirm('End trading? Existing positions remain monitored.'))return;
  }
-
  message.textContent='Sending command...';
-
  try{
   const response=await fetch('/control/'+action,{method:'POST'});
   const data=await response.json();
@@ -2446,11 +2205,11 @@ async function update(){
   document.getElementById('drawdown').textContent=s.max_drawdown+'%';
 
   let learning=d.learning;
-
   document.getElementById('learnsamples').textContent=learning.samples+'/'+learning.minimum_samples+' minimum';
   document.getElementById('learnupdates').textContent=learning.updates;
   document.getElementById('learnresult').textContent=learning.last_result||'Waiting';
-  document.getElementById('learnstatus').textContent=learning.samples>=learning.minimum_samples?'ADAPTIVE':'COLLECTING';
+  document.getElementById('learnstatus').textContent=
+   learning.samples>=learning.minimum_samples?'ADAPTIVE':'COLLECTING';
 
   document.getElementById('learnmessage').textContent=
    learning.samples>=learning.minimum_samples
@@ -2474,13 +2233,13 @@ async function update(){
    <td class="green">${s.long_score??0}</td>
    <td class="red">${s.short_score??0}</td>
    <td class="${color(s.signal)}">${safe(s.signal||'WAIT')}</td>
-   <td>${safe(s.trend_15m||s.hourly_trend||'-')}</td></tr>`;
+   <td>${safe(s.trend_5m||'-')}</td></tr>`;
 
    details+=`<p><b>${safe(s.symbol)}</b> |
-   5M RSI ${s.rsi_5m??'-'} | 15M RSI ${s.rsi_15m??'-'} |
-   15M ADX ${s.adx??'-'} |
-   ATR ${price(s.atr)} |
-   15M Volume ${s.volume_ratio??'-'}x |
+   5M RSI ${s.rsi_5m??'-'} |
+   5M ADX ${s.adx??'-'} |
+   5M ATR ${price(s.atr)} |
+   5M Volume ${s.volume_ratio??'-'}x |
    Orderbook ${s.orderbook_imbalance??'-'} |
    Funding ${s.funding??'-'} |
    OI ${s.oi_change??'-'}% |
@@ -2501,7 +2260,8 @@ async function update(){
     <td>${price(p.stop_loss)}</td></tr>`;
   }
 
-  document.getElementById('positions').innerHTML=positionRows||'<tr><td colspan="8">No open positions</td></tr>';
+  document.getElementById('positions').innerHTML=
+   positionRows||'<tr><td colspan="8">No open positions</td></tr>';
 
   let historyRows='';
   for(let p of d.history){
@@ -2514,7 +2274,8 @@ async function update(){
     <td>${safe(p.reason)}</td></tr>`;
   }
 
-  document.getElementById('history').innerHTML=historyRows||'<tr><td colspan="9">No completed trades yet</td></tr>';
+  document.getElementById('history').innerHTML=
+   historyRows||'<tr><td colspan="9">No completed trades yet</td></tr>';
 
  }catch(e){
   document.getElementById('scanner').textContent='CONNECTION ERROR';
@@ -2542,7 +2303,6 @@ def home():
 @app.route("/health")
 def health():
     start_worker_once()
-
     return jsonify({
         "status": "ok",
         "version": VERSION,
@@ -2576,10 +2336,7 @@ def api_data():
     start_worker_once()
 
     with lock:
-        positions = [
-            dict(p) for p in state["positions"]
-        ]
-
+        positions = [dict(p) for p in state["positions"]]
         history = []
 
         for item in state["history"]:
@@ -2597,23 +2354,17 @@ def api_data():
         last_error = state["last_error"]
 
     unrealized = sum(
-        number(p.get("unrealized_pnl"))
-        for p in positions
+        number(p.get("unrealized_pnl")) for p in positions
     )
-
     used_margin = sum(
-        number(p.get("margin"))
-        for p in positions
+        number(p.get("margin")) for p in positions
     )
 
     totals = {
         "balance": round(balance, 4),
         "unrealized": round(unrealized, 4),
         "equity": round(balance + unrealized, 4),
-        "available_balance": round(
-            balance - used_margin,
-            4
-        ),
+        "available_balance": round(balance - used_margin, 4),
         "used_margin": round(used_margin, 4)
     }
 
@@ -2660,9 +2411,7 @@ def stop():
     return jsonify({
         "status": "stopped",
         "saved": saved,
-        "message": (
-            "Trading stopped. Existing positions remain monitored."
-        )
+        "message": "Trading stopped. Existing positions remain monitored."
     })
 
 
