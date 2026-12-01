@@ -102,8 +102,8 @@ if BYBIT_API_KEY and BYBIT_API_SECRET:
     try:
         private_api = HTTP(
             testnet=False,
-            api_key=vA9UkYkaoBHPySdPT9,
-           api_secret=8uZSZDZdn8ra8xX4ephBuI7yOkyLpGKyot7h,
+            api_key="vA9UkYkaoBHPySdPT9",
+          api_secret="8uZSZDZdn8ra8xX4ephBuI7yOkyLpGKyot7h",
             timeout=15
         )
     except Exception:
