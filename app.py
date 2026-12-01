@@ -38,9 +38,9 @@ ENTRY_SCORE = 55
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
-LONG_RSI_MAX = 75
-SHORT_RSI_MIN = 25
-SHORT_RSI_MAX = 40
+LONG_RSI_MAX = 70
+SHORT_RSI_MIN = 30
+SHORT_RSI_MAX = 45
 
 STOP_LOSS_PERCENT = 0.014
 TAKE_PROFIT_PERCENT = 0.017
@@ -2467,4 +2467,4 @@ if __name__ == "__main__":
         debug=False,
         use_reloader=False,
         threaded=True
-    )
+    ):
