@@ -69,11 +69,13 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 # ENVIRONMENT
 # ============================================================
 
+# On Render, set DATA_DIR to the disk mount path, e.g. /var/data.
+# Without a persistent disk, /tmp storage is temporary.
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp")
 STATE_FILE = os.path.join(DATA_DIR, "coinsentra_v16.json")
 
-BYBIT_API_KEY = os.environ.get("BYBIT_API_KEY", "")
-BYBIT_API_SECRET = os.environ.get("BYBIT_API_SECRET", "")
+BYBIT_API_KEY = os.environ.get("BYBIT_API_KEY", "").strip()
+BYBIT_API_SECRET = os.environ.get("BYBIT_API_SECRET", "").strip()
 
 # ============================================================
 # LOGGING / APP
@@ -98,12 +100,14 @@ worker_started = False
 public_api = HTTP(testnet=False, timeout=15)
 private_api = None
 
+# Read-only account access. No order placement is implemented.
+# Credentials are read from Render environment variables only.
 if BYBIT_API_KEY and BYBIT_API_SECRET:
     try:
         private_api = HTTP(
             testnet=False,
-            api_key="vA9UkYkaoBHPySdPT9",
-          api_secret="8uZSZDZdn8ra8xX4ephBuI7yOkyLpGKyot7h",
+            api_key=BYBIT_API_KEY,
+            api_secret=BYBIT_API_SECRET,
             timeout=15
         )
     except Exception:
@@ -140,6 +144,7 @@ def check_bybit_result(result):
 
     return result
 
+
 # ============================================================
 # LEARNING STATE
 # ============================================================
@@ -158,6 +163,7 @@ def default_learning():
         "processed_ids": [],
         "weights": default_weights()
     }
+
 
 # ============================================================
 # STATE
@@ -210,9 +216,9 @@ def state_snapshot():
 
 def save_state():
     try:
-        snapshot = state_snapshot()
         os.makedirs(DATA_DIR, exist_ok=True)
 
+        snapshot = state_snapshot()
         temporary = STATE_FILE + ".tmp"
 
         with open(temporary, "w", encoding="utf-8") as file:
@@ -226,6 +232,17 @@ def save_state():
             os.fsync(file.fileno())
 
         os.replace(temporary, STATE_FILE)
+
+        # Best-effort directory sync after atomic replacement.
+        try:
+            directory_fd = os.open(DATA_DIR, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except Exception:
+            pass
+
         return True
 
     except Exception:
@@ -562,7 +579,7 @@ def get_candles(symbol, interval=CANDLE_INTERVAL, limit=200):
         ):
             candles.append(candle)
 
-    # Bybit returns the newest candle, which may still be forming.
+    # Exclude the newest candle because it may still be forming.
     completed = candles[:-1]
 
     if len(completed) < 60:
@@ -806,7 +823,7 @@ def atr(candles, period=14):
 
 
 def adx_approx(candles, period=14):
-    """Standard Wilder ADX with correctly seeded DI, DX and ADX."""
+    """Standard Wilder ADX with seeded DI, DX and ADX."""
     if len(candles) < (period * 2 + 1):
         return 0.0
 
@@ -856,7 +873,6 @@ def adx_approx(candles, period=14):
 
         return 100.0 * abs(plus_di - minus_di) / denominator
 
-    # Include the initial Wilder-smoothed DI calculation.
     dx_values.append(
         calculate_dx(
             smoothed_tr,
@@ -887,7 +903,6 @@ def adx_approx(candles, period=14):
     if len(dx_values) < period:
         return 0.0
 
-    # ADX seed is the SMA of the first period DX values.
     adx_value = sum(dx_values[:period]) / period
 
     for value in dx_values[period:]:
@@ -1151,7 +1166,6 @@ def calculate_signal(
 
     features = {name: 0.0 for name in LEARNING_FEATURES}
 
-    # 5-minute fast EMA trend
     if five["ema9"] > five["ema21"]:
         features["trend_fast"] = 1
         long_score += 14 * weights["trend_fast"]
@@ -1159,7 +1173,6 @@ def calculate_signal(
         features["trend_fast"] = -1
         short_score += 14 * weights["trend_fast"]
 
-    # 5-minute slow EMA trend
     if five["ema21"] > five["ema50"]:
         features["trend_slow"] = 1
         long_score += 12 * weights["trend_slow"]
@@ -1167,11 +1180,9 @@ def calculate_signal(
         features["trend_slow"] = -1
         short_score += 12 * weights["trend_slow"]
 
-    # RSI entry ranges
     if LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX:
         features["rsi"] = 1
         long_score += 8 * weights["rsi"]
-
     elif SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX:
         features["rsi"] = -1
         short_score += 8 * weights["rsi"]
@@ -1184,7 +1195,6 @@ def calculate_signal(
         features["macd"] = -1
         short_score += 8 * weights["macd"]
 
-    # Volume direction uses the same 5-minute EMA trend.
     if five["volume_ratio"] >= 1.0:
         if five["ema9"] > five["ema21"]:
             features["volume"] = 1
@@ -1200,7 +1210,6 @@ def calculate_signal(
         features["orderbook"] = -1
         short_score += 5 * weights["orderbook"]
 
-    # Confirmation is also derived from 5-minute candles.
     if five["ema9"] > five["ema21"]:
         features["confirmation"] = 1
         long_score += 15 * weights["confirmation"]
@@ -1208,14 +1217,13 @@ def calculate_signal(
         features["confirmation"] = -1
         short_score += 15 * weights["confirmation"]
 
-    # No higher timeframe is fetched; this feature uses 5-minute structure.
+    # This is 5m structure, not a separately fetched higher timeframe.
     if (
         five["ema9"] > five["ema21"]
         and five["ema21"] > five["ema50"]
     ):
         features["higher_timeframe"] = 1
         long_score += 20 * weights["higher_timeframe"]
-
     elif (
         five["ema9"] < five["ema21"]
         and five["ema21"] < five["ema50"]
@@ -1256,7 +1264,6 @@ def calculate_signal(
     long_score = min(100, round(long_score))
     short_score = min(100, round(short_score))
 
-    # Entry conditions: 5-minute trend, RSI, ADX and volume.
     long_confirmed = (
         LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX
         and five["ema9"] > five["ema21"]
@@ -1764,7 +1771,6 @@ def scan_symbol(symbol):
 
     five = analyze_candles(five_candles)
 
-    # Use live ticker for entry and displayed current price.
     live_price = get_price(symbol)
     five["price"] = live_price
 
@@ -2307,7 +2313,8 @@ def health():
         "status": "ok",
         "version": VERSION,
         "paper_trading": True,
-        "storage": "LOCAL JSON"
+        "storage": "LOCAL JSON",
+        "data_dir": DATA_DIR
     })
 
 
