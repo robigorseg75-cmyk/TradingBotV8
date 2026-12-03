@@ -16,6 +16,7 @@ from pybit.unified_trading import HTTP
 # BYBIT | RENDER | LOCAL JSON | PAPER TRADING
 # CORRECTED WILDER INDICATORS | 5M ONLY
 # THREE-CANDLE ENTRY CONFIRMATION
+# ENTRY BLOCK REASONS
 # ============================================================
 
 VERSION = "16.7"
@@ -1455,6 +1456,105 @@ def symbol_in_cooldown(symbol):
 
 
 # ============================================================
+# ENTRY BLOCK REASON
+# ============================================================
+
+def get_entry_block_reason(symbol, side, price):
+    """
+    Checks the same safety and sizing conditions used by
+    open_paper_position and returns the exact blocking reason.
+    Returns None when the entry is allowed to proceed.
+    """
+
+    if not PAPER_TRADING:
+        return "Paper trading is disabled"
+
+    if side not in ("LONG", "SHORT"):
+        return "Invalid trade direction"
+
+    if price <= 0:
+        return "Invalid entry price"
+
+    if symbol_in_cooldown(symbol):
+        with lock:
+            closed_at = number(
+                state["last_closed_by_symbol"].get(symbol)
+            )
+
+        remaining = max(
+            0,
+            int(COOLDOWN_SECONDS - (time.time() - closed_at))
+        )
+
+        return f"Cooldown active: {remaining}s remaining"
+
+    with lock:
+        if not state["running"]:
+            return "Trading is stopped"
+
+        if len(state["positions"]) >= MAX_POSITIONS:
+            return f"Maximum positions reached: {MAX_POSITIONS}"
+
+        if any(
+            p.get("symbol") == symbol
+            for p in state["positions"]
+        ):
+            return "Position already open for this symbol"
+
+        if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
+            return "Daily loss limit reached"
+
+        balance = number(state["balance"])
+
+        if balance <= 0:
+            return "Account balance is zero or negative"
+
+        used_margin = sum(
+            number(p.get("margin"))
+            for p in state["positions"]
+        )
+
+        available_balance = max(0.0, balance - used_margin)
+
+        if available_balance <= 0:
+            return "No available balance"
+
+        stop_distance = price * STOP_LOSS_PERCENT
+        risk_amount = min(RISK_PER_TRADE, balance * 0.005)
+
+        if stop_distance <= 0:
+            return "Invalid stop-loss distance"
+
+        quantity = risk_amount / stop_distance
+        minimum_quantity = MIN_TRADE_NOTIONAL / price
+        quantity = max(quantity, minimum_quantity)
+
+        max_notional = balance * MAX_EQUITY_EXPOSURE
+        affordable_notional = available_balance * LEVERAGE
+        max_notional = min(max_notional, affordable_notional)
+
+        if max_notional < MIN_TRADE_NOTIONAL:
+            return "Insufficient balance for minimum $60 position"
+
+        quantity = min(quantity, max_notional / price)
+
+        if quantity <= 0:
+            return "Calculated position quantity is zero"
+
+        notional = quantity * price
+
+        if notional < MIN_TRADE_NOTIONAL:
+            return "Position is below minimum $60 notional"
+
+        margin = notional / LEVERAGE
+
+        if margin > available_balance:
+            return "Insufficient available balance for margin"
+
+    return None
+
+
+# ============================================================
 # OPEN PAPER POSITION
 # ============================================================
 
@@ -1470,28 +1570,31 @@ def open_paper_position(
         or side not in ("LONG", "SHORT")
         or price <= 0
     ):
-        return False
+        return False, "Invalid trade request or paper mode disabled"
 
-    if symbol_in_cooldown(symbol):
-        return False
+    block_reason = get_entry_block_reason(symbol, side, price)
+
+    if block_reason:
+        return False, block_reason
 
     with lock:
+        # Recheck critical conditions under the state lock.
         if not state["running"]:
-            return False
+            return False, "Trading is stopped"
 
         if len(state["positions"]) >= MAX_POSITIONS:
-            return False
+            return False, f"Maximum positions reached: {MAX_POSITIONS}"
 
         if any(p.get("symbol") == symbol for p in state["positions"]):
-            return False
+            return False, "Position already open for this symbol"
 
         if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
             state["running"] = False
-            return False
+            return False, "Daily loss limit reached"
 
         balance = number(state["balance"])
         if balance <= 0:
-            return False
+            return False, "Account balance is zero or negative"
 
         used_margin = sum(
             number(p.get("margin")) for p in state["positions"]
@@ -1499,7 +1602,7 @@ def open_paper_position(
 
         available_balance = max(0.0, balance - used_margin)
         if available_balance <= 0:
-            return False
+            return False, "No available balance"
 
         stop_distance = price * STOP_LOSS_PERCENT
         risk_amount = min(RISK_PER_TRADE, balance * 0.005)
@@ -1513,20 +1616,20 @@ def open_paper_position(
         max_notional = min(max_notional, affordable_notional)
 
         if max_notional < MIN_TRADE_NOTIONAL:
-            return False
+            return False, "Insufficient balance for minimum $60 position"
 
         quantity = min(quantity, max_notional / price)
 
         if quantity <= 0:
-            return False
+            return False, "Calculated position quantity is zero"
 
         notional = quantity * price
         if notional < MIN_TRADE_NOTIONAL:
-            return False
+            return False, "Position is below minimum $60 notional"
 
         margin = notional / LEVERAGE
         if margin > available_balance:
-            return False
+            return False, "Insufficient available balance for margin"
 
         if side == "LONG":
             stop_price = price * (1 - STOP_LOSS_PERCENT)
@@ -1570,14 +1673,14 @@ def open_paper_position(
             ]
 
         log.error("POSITION ROLLED BACK - JSON SAVE FAILED")
-        return False
+        return False, "State save failed: position rolled back"
 
     log.info(
         "PAPER OPEN | %s | %s | Entry %.8f | SL %.8f | TP %.8f | Notional %.2f | Margin %.2f",
         side, symbol, price, stop_price, target_price, notional, margin
     )
 
-    return True
+    return True, "Paper position opened"
 
 
 # ============================================================
@@ -1899,9 +2002,32 @@ def scan_symbol(symbol):
         "trend_15m": trend,
         "hourly_trend": trend,
         **signal,
+        "entry_status": "WAITING",
+        "entry_block_reason": signal.get("entry_reason", "No signal"),
         "updated": now_text(),
         "data_error": None
     }
+
+    if signal["signal"] in ("LONG", "SHORT"):
+        block_reason = get_entry_block_reason(
+            symbol,
+            signal["signal"],
+            live_price
+        )
+
+        if block_reason:
+            data["entry_status"] = "BLOCKED"
+            data["entry_block_reason"] = block_reason
+        else:
+            data["entry_status"] = "READY"
+            data["entry_block_reason"] = "Entry conditions approved"
+
+    else:
+        data["entry_status"] = "WAITING"
+        data["entry_block_reason"] = signal.get(
+            "entry_reason",
+            "No valid signal"
+        )
 
     with lock:
         state["symbols"][symbol] = data
@@ -1911,7 +2037,7 @@ def scan_symbol(symbol):
         )
 
     if should_open:
-        opened = open_paper_position(
+        opened, open_reason = open_paper_position(
             symbol,
             signal["signal"],
             live_price,
@@ -1920,12 +2046,28 @@ def scan_symbol(symbol):
         )
 
         if opened:
+            data["entry_status"] = "OPENED"
+            data["entry_block_reason"] = "Paper position opened"
+
             log.info(
                 "ENTRY TRIGGERED | %s | %s | %s",
                 symbol,
                 signal["signal"],
                 signal.get("entry_reason")
             )
+        else:
+            data["entry_status"] = "BLOCKED"
+            data["entry_block_reason"] = open_reason
+
+            log.info(
+                "ENTRY BLOCKED | %s | %s | %s",
+                symbol,
+                signal["signal"],
+                open_reason
+            )
+
+        with lock:
+            state["symbols"][symbol] = data
 
     return data
 
@@ -1958,6 +2100,8 @@ def background_worker():
                         )
                         existing["symbol"] = symbol
                         existing["data_error"] = str(error)[:180]
+                        existing["entry_status"] = "SCAN ERROR"
+                        existing["entry_block_reason"] = str(error)[:180]
                         state["symbols"][symbol] = existing
 
             risk_check()
@@ -2118,6 +2262,9 @@ th{color:#9bb0ce}
 .stat strong{display:block;font-size:18px;margin-top:5px}
 .weight{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #293a50}
 .pattern{font-weight:bold}
+.entry-block{color:#ffcf65;font-weight:bold}
+.entry-ready{color:#39df9a;font-weight:bold}
+.entry-opened{color:#36d9ff;font-weight:bold}
 </style>
 </head>
 <body>
@@ -2182,7 +2329,7 @@ th{color:#9bb0ce}
 <div id="scanner" class="small">WAITING FOR MARKET DATA</div>
 <div class="scroll">
 <table>
-<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>5M TREND</th></tr></thead>
+<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>5M TREND</th><th>ENTRY STATUS</th></tr></thead>
 <tbody id="markets"></tbody>
 </table>
 </div>
@@ -2259,6 +2406,12 @@ function safe(x){
 }
 function color(x){return x==='LONG'?'green':x==='SHORT'?'red':'yellow';}
 function pnlColor(x){return Number(x)>=0?'green':'red';}
+function entryClass(x){
+ if(x==='OPENED')return 'entry-opened';
+ if(x==='READY')return 'entry-ready';
+ if(x==='BLOCKED'||x==='SCAN ERROR')return 'entry-block';
+ return 'yellow';
+}
 
 async function update(){
  try{
@@ -2323,7 +2476,8 @@ async function update(){
    <td class="green">${s.long_score??0}</td>
    <td class="red">${s.short_score??0}</td>
    <td class="${color(s.signal)}">${safe(s.signal||'WAIT')}</td>
-   <td>${safe(s.trend_5m||'-')}</td></tr>`;
+   <td>${safe(s.trend_5m||'-')}</td>
+   <td class="${entryClass(s.entry_status)}">${safe(s.entry_status||'WAITING')}</td></tr>`;
 
    details+=`<p><b>${safe(s.symbol)}</b> |
    5M RSI ${s.rsi_5m??'-'} |
@@ -2335,11 +2489,13 @@ async function update(){
    OI ${s.oi_change??'-'}% |
    <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span> |
    THREE CANDLE: ${safe(s.three_candle_direction||'NONE')} |
-   ENTRY: ${safe(s.entry_reason||'-')}
+   ENTRY: ${safe(s.entry_reason||'-')} |
+   <span class="${entryClass(s.entry_status)}">STATUS: ${safe(s.entry_status||'WAITING')}</span> |
+   <span class="entry-block">REASON: ${safe(s.entry_block_reason||'-')}</span>
    ${s.data_error?' | ERROR: '+safe(s.data_error):''}</p>`;
   }
 
-  document.getElementById('markets').innerHTML=rows||'<tr><td colspan="6">Waiting for market scan</td></tr>';
+  document.getElementById('markets').innerHTML=rows||'<tr><td colspan="7">Waiting for market scan</td></tr>';
   document.getElementById('indicators').innerHTML=details||'Waiting for data';
 
   let positionRows='';
