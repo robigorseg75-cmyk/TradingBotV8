@@ -15,6 +15,7 @@ from pybit.unified_trading import HTTP
 # COINSENTRA TRADING BRAIN V16.7
 # BYBIT | RENDER | LOCAL JSON | PAPER TRADING
 # CORRECTED WILDER INDICATORS | 5M ONLY
+# THREE-CANDLE ENTRY CONFIRMATION
 # ============================================================
 
 VERSION = "16.7"
@@ -35,12 +36,13 @@ MAX_EQUITY_EXPOSURE = 0.10
 
 SCAN_SECONDS = 30
 ENTRY_SCORE = 55
+THREE_CANDLE_ENTRY_SCORE = 60
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
 LONG_RSI_MAX = 75
-SHORT_RSI_MIN = 30
-SHORT_RSI_MAX = 45
+SHORT_RSI_MIN = 25
+SHORT_RSI_MAX = 40
 
 STOP_LOSS_PERCENT = 0.014
 TAKE_PROFIT_PERCENT = 0.017
@@ -69,8 +71,6 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 # ENVIRONMENT
 # ============================================================
 
-# On Render, set DATA_DIR to the disk mount path, e.g. /var/data.
-# Without a persistent disk, /tmp storage is temporary.
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp")
 STATE_FILE = os.path.join(DATA_DIR, "coinsentra_v16.json")
 
@@ -100,8 +100,7 @@ worker_started = False
 public_api = HTTP(testnet=False, timeout=15)
 private_api = None
 
-# Read-only account access. No order placement is implemented.
-# Credentials are read from Render environment variables only.
+# Read-only account access. No live order placement is implemented.
 if BYBIT_API_KEY and BYBIT_API_SECRET:
     try:
         private_api = HTTP(
@@ -233,7 +232,6 @@ def save_state():
 
         os.replace(temporary, STATE_FILE)
 
-        # Best-effort directory sync after atomic replacement.
         try:
             directory_fd = os.open(DATA_DIR, os.O_RDONLY)
             try:
@@ -914,6 +912,50 @@ def adx_approx(candles, period=14):
 
 
 # ============================================================
+# THREE-CANDLE DIRECTION
+# ============================================================
+
+def three_candle_direction(candles):
+    """
+    LONG:
+      - Last three completed candles are bullish.
+      - Each candle closes higher than the previous candle.
+
+    SHORT:
+      - Last three completed candles are bearish.
+      - Each candle closes lower than the previous candle.
+    """
+    if len(candles) < 3:
+        return None
+
+    a, b, c = candles[-3:]
+
+    bullish = (
+        a["close"] > a["open"]
+        and b["close"] > b["open"]
+        and c["close"] > c["open"]
+        and b["close"] > a["close"]
+        and c["close"] > b["close"]
+    )
+
+    bearish = (
+        a["close"] < a["open"]
+        and b["close"] < b["open"]
+        and c["close"] < c["open"]
+        and b["close"] < a["close"]
+        and c["close"] < b["close"]
+    )
+
+    if bullish:
+        return "LONG"
+
+    if bearish:
+        return "SHORT"
+
+    return None
+
+
+# ============================================================
 # CANDLESTICK PATTERN RECOGNITION
 # ============================================================
 
@@ -948,7 +990,8 @@ def detect_candlestick_patterns(candles):
         "neutral": [],
         "score": 0,
         "signal": "NEUTRAL",
-        "display": "No pattern"
+        "display": "No pattern",
+        "three_candle_direction": three_candle_direction(candles)
     }
 
     if len(candles) < 5:
@@ -1158,7 +1201,8 @@ def calculate_signal(
         "neutral": [],
         "score": 0,
         "signal": "NEUTRAL",
-        "display": "No pattern"
+        "display": "No pattern",
+        "three_candle_direction": None
     }
 
     long_score = 0.0
@@ -1217,7 +1261,6 @@ def calculate_signal(
         features["confirmation"] = -1
         short_score += 15 * weights["confirmation"]
 
-    # This is 5m structure, not a separately fetched higher timeframe.
     if (
         five["ema9"] > five["ema21"]
         and five["ema21"] > five["ema50"]
@@ -1281,14 +1324,43 @@ def calculate_signal(
     )
 
     signal = "WAIT"
+    entry_reason = "Standard confirmation not met"
 
+    three_direction = candle_patterns.get(
+        "three_candle_direction"
+    )
+
+    # THREE-CANDLE ENTRY:
+    # Three completed rising candles + score >= 60 + LONG RSI range.
+    # This bypasses the stricter EMA/ADX/volume confirmation gates.
     if (
+        three_direction == "LONG"
+        and long_score >= THREE_CANDLE_ENTRY_SCORE
+        and long_score > short_score
+        and LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX
+    ):
+        signal = "LONG"
+        entry_reason = "THREE RISING CANDLES + SCORE 60+"
+
+    # Three completed falling candles + score >= 60 + SHORT RSI range.
+    elif (
+        three_direction == "SHORT"
+        and short_score >= THREE_CANDLE_ENTRY_SCORE
+        and short_score > long_score
+        and SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX
+    ):
+        signal = "SHORT"
+        entry_reason = "THREE FALLING CANDLES + SCORE 60+"
+
+    # Original standard entry rules remain as fallback.
+    elif (
         long_score >= ENTRY_SCORE
         and long_score - short_score >= 12
         and long_confirmed
         and five["price"] > five["ema21"]
     ):
         signal = "LONG"
+        entry_reason = "STANDARD LONG CONFIRMATION"
 
     elif (
         short_score >= ENTRY_SCORE
@@ -1297,11 +1369,14 @@ def calculate_signal(
         and five["price"] < five["ema21"]
     ):
         signal = "SHORT"
+        entry_reason = "STANDARD SHORT CONFIRMATION"
 
     return {
         "long_score": long_score,
         "short_score": short_score,
         "signal": signal,
+        "entry_reason": entry_reason,
+        "three_candle_direction": three_direction,
         "features": features,
         "candle_pattern": candle_patterns.get(
             "display", "No pattern"
@@ -1836,13 +1911,21 @@ def scan_symbol(symbol):
         )
 
     if should_open:
-        open_paper_position(
+        opened = open_paper_position(
             symbol,
             signal["signal"],
             live_price,
             signal["features"],
             five["atr"]
         )
+
+        if opened:
+            log.info(
+                "ENTRY TRIGGERED | %s | %s | %s",
+                symbol,
+                signal["signal"],
+                signal.get("entry_reason")
+            )
 
     return data
 
@@ -2134,6 +2217,7 @@ th{color:#9bb0ce}
 <div class="card small">
 Version 16.7 | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
 5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-40<br>
+Three consecutive rising/falling candles + score 60+ entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
 Maximum 3 positions | Minimum $60 notional<br>
 Stop loss 1.4% | Take profit 1.7%<br>
@@ -2249,7 +2333,9 @@ async function update(){
    Orderbook ${s.orderbook_imbalance??'-'} |
    Funding ${s.funding??'-'} |
    OI ${s.oi_change??'-'}% |
-   <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span>
+   <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span> |
+   THREE CANDLE: ${safe(s.three_candle_direction||'NONE')} |
+   ENTRY: ${safe(s.entry_reason||'-')}
    ${s.data_error?' | ERROR: '+safe(s.data_error):''}</p>`;
   }
 
