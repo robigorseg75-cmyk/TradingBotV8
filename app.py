@@ -75,8 +75,8 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp")
 STATE_FILE = os.path.join(DATA_DIR, "coinsentra_v16.json")
 
-BYBIT_API_KEY = os.environ.get("BYBIT_API_KEY", "").strip()
-BYBIT_API_SECRET = os.environ.get("BYBIT_API_SECRET", "").strip()
+BYBIT_API_KEY = os.environ.get("SJMzvavxqzLN1x7bq8", "").strip()
+BYBIT_API_SECRET = os.environ.get("19ZxwySPp6rLRiEe0KHeuCQhgdwznf90pGsl", "").strip()
 
 # ============================================================
 # LOGGING / APP
