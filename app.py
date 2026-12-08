@@ -1,3 +1,4 @@
+
 import os
 import json
 import time
@@ -1955,11 +1956,20 @@ def record_exchange_closed_trades():
             )
 
 
+# ============================================================
+# LIVE POSITION MONITOR - CORRECTED CLOSED-TRADE ORDER
+# ============================================================
+
 def monitor_positions():
     if private_api is None:
         return
 
     try:
+        # FIX: Reconcile closed trades BEFORE replacing local positions.
+        # This preserves the previous local position data so closed
+        # positions can be matched against Bybit's closed-PnL records.
+        record_exchange_closed_trades()
+
         exchange_positions = get_exchange_positions()
 
         with lock:
@@ -1984,8 +1994,6 @@ def monitor_positions():
 
         with lock:
             state["positions"] = exchange_positions
-
-        record_exchange_closed_trades()
 
         wallet = get_wallet()
         with lock:
