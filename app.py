@@ -37,7 +37,7 @@ MAX_EQUITY_EXPOSURE = 0.10
 
 SCAN_SECONDS = 30
 ENTRY_SCORE = 55
-THREE_CANDLE_ENTRY_SCORE = 60
+THREE_CANDLE_ENTRY_SCORE = 50
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
@@ -1417,7 +1417,7 @@ def position_net_pnl(position, price):
 
 
 def account_totals():
-    try:
+    t	ry:
         wallet = get_wallet()
         with lock:
             positions = [dict(p) for p in state["positions"]]
@@ -1527,11 +1527,11 @@ def get_entry_block_reason(symbol, side, price):
         max_notional = min(max_notional, affordable_notional)
 
         if max_notional < MIN_TRADE_NOTIONAL:
-            return "Insufficient balance for minimum $100 position"
+            return "Insufficient balance for minimum $10 position"
 
         quantity = min(quantity, max_notional / price)
         if quantity <= 0 or quantity * price < MIN_TRADE_NOTIONAL:
-            return "Position is below minimum $100 notional"
+            return "Position is below minimum $10 notional"
 
         margin = quantity * price / LEVERAGE
         if margin > available_balance:
