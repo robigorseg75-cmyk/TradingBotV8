@@ -32,6 +32,7 @@ CATEGORY = "linear"
 LEVERAGE = 12
 MAX_POSITIONS = 3
 MIN_TRADE_NOTIONAL = 8.0
+POSITION_MARGIN_USDT = 7.0
 DAILY_LOSS_LIMIT = 10.0
 START_BALANCE = 10000.0
 RISK_PER_TRADE = 3.0
@@ -48,7 +49,7 @@ SHORT_RSI_MIN = 20
 SHORT_RSI_MAX = 45
 
 STOP_LOSS_PERCENT = 0.012
-TAKE_PROFIT_PERCENT = 0.015
+TAKE_PROFIT_PERCENT = 0.018
 COOLDOWN_SECONDS = 60
 FEE_RATE = 0.00055
 PAPER_TRADING = False
@@ -1884,23 +1885,17 @@ def get_entry_block_reason(symbol, side, price):
         if available_balance <= 0:
             return "No available USDT balance"
 
-        risk_amount = min(RISK_PER_TRADE, balance * 0.005)
-        stop_distance = price * STOP_LOSS_PERCENT
+        target_notional = POSITION_MARGIN_USDT * LEVERAGE
+        max_notional = min(
+            balance * MAX_EQUITY_EXPOSURE,
+            available_balance * LEVERAGE
+        )
+        notional = min(target_notional, max_notional)
 
-        if stop_distance <= 0:
-            return "Invalid stop-loss distance"
-
-        quantity = risk_amount / stop_distance
-        quantity = max(quantity, MIN_TRADE_NOTIONAL / price)
-
-        max_notional = balance * MAX_EQUITY_EXPOSURE
-        affordable_notional = available_balance * LEVERAGE
-        max_notional = min(max_notional, affordable_notional)
-
-        if max_notional < MIN_TRADE_NOTIONAL:
+        if notional < MIN_TRADE_NOTIONAL:
             return "Insufficient balance for minimum $8 position"
 
-        quantity = min(quantity, max_notional / price)
+        quantity = notional / price
 
         if quantity <= 0 or quantity * price < MIN_TRADE_NOTIONAL:
             return "Position is below minimum $8 notional"
@@ -1994,18 +1989,14 @@ def open_live_position(
         balance = wallet["equity"]
         available = wallet["available_balance"]
 
-        risk_amount = min(RISK_PER_TRADE, balance * 0.005)
-        stop_distance = price * STOP_LOSS_PERCENT
-
-        quantity = risk_amount / stop_distance
-        quantity = max(quantity, MIN_TRADE_NOTIONAL / price)
-
+        target_notional = POSITION_MARGIN_USDT * LEVERAGE
         max_notional = min(
             balance * MAX_EQUITY_EXPOSURE,
             available * LEVERAGE
         )
+        notional = min(target_notional, max_notional)
 
-        quantity = min(quantity, max_notional / price)
+        quantity = notional / price
         quantity = decimal_floor(quantity, rules["qty_step"])
 
         min_notional = max(
