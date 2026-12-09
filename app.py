@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -14,13 +13,13 @@ from flask import Flask, jsonify, render_template_string
 from pybit.unified_trading import HTTP
 
 # ============================================================
-# COINSENTRA TRADING BRAIN V16.7
+# COINSENTRA TRADING BRAIN V16.8
 # BYBIT MAINNET | LIVE HEDGE MODE | RENDER | LOCAL JSON
+# CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
-# THREE-CANDLE ENTRY CONFIRMATION | LIVE EXCHANGE TP/SL
 # ============================================================
 
-VERSION = "16.7-LIVE"
+VERSION = "16.8-LIVE"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -28,7 +27,7 @@ SYMBOLS = [
 ]
 
 CATEGORY = "linear"
-LEVERAGE = 8
+LEVERAGE = 12
 MAX_POSITIONS = 3
 MIN_TRADE_NOTIONAL = 8.0
 DAILY_LOSS_LIMIT = 10.0
@@ -52,6 +51,7 @@ COOLDOWN_SECONDS = 60
 FEE_RATE = 0.00055
 PAPER_TRADING = False
 MAX_HISTORY = 500
+MAX_PENDING_CLOSED = 300
 
 LEARNING_FEATURES = [
     "trend_fast", "trend_slow", "rsi", "macd",
@@ -169,6 +169,58 @@ def private_ready():
     return private_api is not None
 
 
+def position_matches(a, b):
+    """Match the same Bybit hedge position using symbol, index and entry."""
+    if a.get("symbol") != b.get("symbol"):
+        return False
+
+    if int(number(a.get("position_idx"))) != int(
+        number(b.get("position_idx"))
+    ):
+        return False
+
+    entry_a = number(a.get("entry"))
+    entry_b = number(b.get("entry"))
+
+    if entry_a > 0 and entry_b > 0:
+        if abs(entry_a - entry_b) / max(entry_a, entry_b) > 0.02:
+            return False
+
+    return True
+
+
+def close_timestamp_ms(row):
+    return int(number(
+        row.get("updatedTime"),
+        number(row.get("createdTime"))
+    ))
+
+
+def exchange_close_key(symbol, row):
+    updated = str(row.get("updatedTime") or row.get("createdTime") or "")
+    order_id = str(row.get("orderId") or "")
+    if not order_id:
+        order_id = (
+            str(row.get("closedSize") or row.get("qty") or "")
+            + "-"
+            + str(row.get("avgEntryPrice") or "")
+            + "-"
+            + str(row.get("avgExitPrice") or "")
+        )
+    return f"{symbol}-{updated}-{order_id}"
+
+
+def close_time_text(timestamp_ms):
+    if timestamp_ms <= 0:
+        return now_text()
+    try:
+        return datetime.fromtimestamp(
+            timestamp_ms / 1000, timezone.utc
+        ).isoformat()
+    except Exception:
+        return now_text()
+
+
 # ============================================================
 # LEARNING STATE
 # ============================================================
@@ -196,6 +248,7 @@ def default_learning():
 state = {
     "balance": START_BALANCE,
     "positions": [],
+    "pending_closed_positions": [],
     "history": [],
     "daily_pnl": 0.0,
     "daily_date": str(date.today()),
@@ -214,9 +267,10 @@ state = {
 
 def state_snapshot():
     with lock:
-        snapshot = {
+        snapshot = copy.deepcopy({
             "balance": state["balance"],
             "positions": state["positions"],
+            "pending_closed_positions": state["pending_closed_positions"],
             "history": state["history"][:MAX_HISTORY],
             "daily_pnl": state["daily_pnl"],
             "daily_date": state["daily_date"],
@@ -230,8 +284,8 @@ def state_snapshot():
             "last_closed_by_symbol": state["last_closed_by_symbol"],
             "version": VERSION,
             "learning": state["learning"]
-        }
-        return json.loads(json.dumps(snapshot, allow_nan=False))
+        })
+    return json.loads(json.dumps(snapshot, allow_nan=False))
 
 
 # ============================================================
@@ -246,7 +300,8 @@ def save_state():
 
         with open(temporary, "w", encoding="utf-8") as file:
             json.dump(
-                snapshot, file,
+                snapshot,
+                file,
                 ensure_ascii=False,
                 allow_nan=False
             )
@@ -296,8 +351,22 @@ def load_state():
         return
 
     with lock:
-        # Never restore paper positions as live exchange positions.
+        # Saved live positions are retained as metadata until Bybit
+        # confirms which positions are actually still open.
+        saved_positions = [
+            p for p in loaded.get("positions", [])
+            if isinstance(p, dict)
+        ]
+
+        saved_pending = [
+            p for p in loaded.get("pending_closed_positions", [])
+            if isinstance(p, dict)
+        ]
+
         state["positions"] = []
+        state["pending_closed_positions"] = (
+            saved_pending + saved_positions
+        )[-MAX_PENDING_CLOSED:]
 
         state["balance"] = number(
             loaded.get("balance"), START_BALANCE
@@ -306,6 +375,7 @@ def load_state():
             t for t in loaded.get("history", [])
             if isinstance(t, dict)
         ][:MAX_HISTORY]
+
         state["daily_pnl"] = number(loaded.get("daily_pnl"))
         state["daily_date"] = loaded.get(
             "daily_date", str(date.today())
@@ -360,8 +430,9 @@ def load_state():
         state["learning"] = merged
 
     log.info(
-        "JSON STATE RECOVERED | History %s | Live positions will be loaded from Bybit",
-        len(state["history"])
+        "JSON STATE RECOVERED | History %s | Pending metadata %s | Live positions will be verified with Bybit",
+        len(state["history"]),
+        len(state["pending_closed_positions"])
     )
 
 
@@ -372,11 +443,13 @@ def load_state():
 def reset_daily():
     today = str(date.today())
     changed = False
+
     with lock:
         if state["daily_date"] != today:
             state["daily_date"] = today
             state["daily_pnl"] = 0.0
             changed = True
+
     if changed:
         save_state()
 
@@ -489,6 +562,7 @@ def get_price(symbol):
     data = result.get("result", {}).get("list", [])
     if not data:
         raise RuntimeError("No ticker returned")
+
     price_value = number(data[0].get("lastPrice"))
     if price_value <= 0:
         raise RuntimeError("Invalid price")
@@ -511,6 +585,7 @@ def get_candles(symbol, interval=CANDLE_INTERVAL, limit=200):
     for row in reversed(raw):
         if len(row) < 6:
             continue
+
         candle = {
             "time": int(row[0]),
             "open": number(row[1]),
@@ -519,6 +594,7 @@ def get_candles(symbol, interval=CANDLE_INTERVAL, limit=200):
             "close": number(row[4]),
             "volume": number(row[5])
         }
+
         if all(
             candle[k] > 0
             for k in ("open", "high", "low", "close")
@@ -544,9 +620,12 @@ def get_orderbook(symbol):
         bid_volume = sum(number(x[1]) for x in bids)
         ask_volume = sum(number(x[1]) for x in asks)
         total = bid_volume + ask_volume
+
         if total <= 0:
             return 0.0
+
         return (bid_volume - ask_volume) / total
+
     except Exception:
         log.exception("Orderbook error for %s", symbol)
         return 0.0
@@ -575,17 +654,21 @@ def get_open_interest(symbol):
                 limit=6
             )
         )
+
         values = [
             number(x.get("openInterest"))
             for x in result.get("result", {}).get("list", [])
         ]
+
         if len(values) >= 2 and values[-2] > 0:
             return (
                 (values[-1] - values[-2])
                 / values[-2] * 100
             )
+
     except Exception:
         log.exception("Open interest error for %s", symbol)
+
     return 0.0
 
 
@@ -596,16 +679,19 @@ def get_open_interest(symbol):
 def ema_series(values, period):
     if period <= 0 or len(values) < period:
         return [None] * len(values)
+
     output = [None] * len(values)
     previous = sum(float(x) for x in values[:period]) / period
     output[period - 1] = previous
     multiplier = 2.0 / (period + 1.0)
+
     for i in range(period, len(values)):
         previous = (
             float(values[i]) * multiplier
             + previous * (1.0 - multiplier)
         )
         output[i] = previous
+
     return output
 
 
@@ -618,14 +704,18 @@ def ema(values, period):
 def rsi(values, period=14):
     if len(values) < period + 1:
         return 50.0
+
     gains = []
     losses = []
+
     for i in range(1, len(values)):
         change = float(values[i]) - float(values[i - 1])
         gains.append(max(change, 0.0))
         losses.append(max(-change, 0.0))
+
     avg_gain = sum(gains[:period]) / period
     avg_loss = sum(losses[:period]) / period
+
     for i in range(period, len(gains)):
         avg_gain = (
             avg_gain * (period - 1) + gains[i]
@@ -633,10 +723,12 @@ def rsi(values, period=14):
         avg_loss = (
             avg_loss * (period - 1) + losses[i]
         ) / period
+
     if avg_loss <= 1e-14:
         return 100.0 if avg_gain > 1e-14 else 50.0
     if avg_gain <= 1e-14:
         return 0.0
+
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
@@ -644,17 +736,22 @@ def rsi(values, period=14):
 def macd_details(values):
     if len(values) < 35:
         return 0.0, 0.0, 0.0
+
     fast = ema_series(values, 12)
     slow = ema_series(values, 26)
     macd_values = []
+
     for i in range(len(values)):
         if fast[i] is not None and slow[i] is not None:
             macd_values.append(fast[i] - slow[i])
+
     if len(macd_values) < 9:
         return 0.0, 0.0, 0.0
+
     signal_values = ema_series(macd_values, 9)
     line = number(macd_values[-1])
     signal_line = number(signal_values[-1])
+
     return line, signal_line, line - signal_line
 
 
@@ -665,10 +762,12 @@ def macd(values):
 def bollinger(values, period=20, multiplier=2):
     if len(values) < period:
         return 0.0, 0.0, 0.0
+
     subset = [float(x) for x in values[-period:]]
     middle = sum(subset) / period
     variance = sum((x - middle) ** 2 for x in subset) / period
     deviation = math.sqrt(variance)
+
     return (
         middle + multiplier * deviation,
         middle,
@@ -679,9 +778,11 @@ def bollinger(values, period=20, multiplier=2):
 def true_ranges(candles):
     if not candles:
         return []
+
     ranges = [
         max(0.0, candles[0]["high"] - candles[0]["low"])
     ]
+
     for i in range(1, len(candles)):
         current = candles[i]
         previous = candles[i - 1]
@@ -690,17 +791,21 @@ def true_ranges(candles):
             abs(current["high"] - previous["close"]),
             abs(current["low"] - previous["close"])
         ))
+
     return ranges
 
 
 def wilder_average(values, period):
     if period <= 0 or len(values) < period:
         return 0.0
+
     average = sum(values[:period]) / period
+
     for value in values[period:]:
         average = (
             average * (period - 1) + value
         ) / period
+
     return average
 
 
@@ -714,6 +819,7 @@ def atr(candles, period=14):
 def adx_approx(candles, period=14):
     if len(candles) < (period * 2 + 1):
         return 0.0
+
     tr_values = []
     plus_dm = []
     minus_dm = []
@@ -721,14 +827,17 @@ def adx_approx(candles, period=14):
     for i in range(1, len(candles)):
         current = candles[i]
         previous = candles[i - 1]
+
         up_move = current["high"] - previous["high"]
         down_move = previous["low"] - current["low"]
+
         plus_dm.append(
             up_move if up_move > down_move and up_move > 0 else 0.0
         )
         minus_dm.append(
             down_move if down_move > up_move and down_move > 0 else 0.0
         )
+
         tr_values.append(max(
             current["high"] - current["low"],
             abs(current["high"] - previous["close"]),
@@ -746,11 +855,14 @@ def adx_approx(candles, period=14):
     def calculate_dx(tr, plus, minus):
         if tr <= 1e-14:
             return 0.0
+
         plus_di = 100.0 * plus / tr
         minus_di = 100.0 * minus / tr
         denominator = plus_di + minus_di
+
         if denominator <= 1e-14:
             return 0.0
+
         return 100.0 * abs(plus_di - minus_di) / denominator
 
     dx_values.append(
@@ -767,17 +879,21 @@ def adx_approx(candles, period=14):
         smoothed_minus = (
             smoothed_minus - smoothed_minus / period + minus_dm[i]
         )
+
         dx_values.append(
             calculate_dx(smoothed_tr, smoothed_plus, smoothed_minus)
         )
 
     if len(dx_values) < period:
         return 0.0
+
     adx_value = sum(dx_values[:period]) / period
+
     for value in dx_values[period:]:
         adx_value = (
             adx_value * (period - 1) + value
         ) / period
+
     return adx_value
 
 
@@ -788,7 +904,9 @@ def adx_approx(candles, period=14):
 def three_candle_direction(candles):
     if len(candles) < 3:
         return None
+
     a, b, c = candles[-3:]
+
     bullish = (
         a["close"] > a["open"]
         and b["close"] > b["open"]
@@ -796,6 +914,7 @@ def three_candle_direction(candles):
         and b["close"] > a["close"]
         and c["close"] > b["close"]
     )
+
     bearish = (
         a["close"] < a["open"]
         and b["close"] < b["open"]
@@ -803,6 +922,7 @@ def three_candle_direction(candles):
         and b["close"] < a["close"]
         and c["close"] < b["close"]
     )
+
     if bullish:
         return "LONG"
     if bearish:
@@ -819,10 +939,12 @@ def candle_parts(candle):
     close_price = candle["close"]
     high = candle["high"]
     low = candle["low"]
+
     body = abs(close_price - open_price)
     candle_range = max(high - low, 1e-12)
     upper_wick = high - max(open_price, close_price)
     lower_wick = min(open_price, close_price) - low
+
     return {
         "body": body,
         "range": candle_range,
@@ -846,6 +968,7 @@ def detect_candlestick_patterns(candles):
         "display": "No pattern",
         "three_candle_direction": three_candle_direction(candles)
     }
+
     if len(candles) < 5:
         return result
 
@@ -853,6 +976,7 @@ def detect_candlestick_patterns(candles):
     p1, p2, p3 = (
         candle_parts(c1), candle_parts(c2), candle_parts(c3)
     )
+
     body1 = p1["body"]
     body2 = p2["body"]
 
@@ -885,6 +1009,7 @@ def detect_candlestick_patterns(candles):
         pb, pc, pd = (
             candle_parts(b), candle_parts(c), candle_parts(d)
         )
+
         if (
             pb["bullish"] and pc["bullish"] and pd["bullish"]
             and b["close"] > a["close"]
@@ -925,6 +1050,7 @@ def detect_candlestick_patterns(candles):
         pb, pc, pd = (
             candle_parts(b), candle_parts(c), candle_parts(d)
         )
+
         if (
             pb["bearish"] and pc["bearish"] and pd["bearish"]
             and c["close"] < b["close"]
@@ -944,10 +1070,12 @@ def detect_candlestick_patterns(candles):
 
     bullish_count = len(result["bullish"])
     bearish_count = len(result["bearish"])
+
     result["score"] = (
         bullish_count * CANDLE_PATTERN_SCORE
         - bearish_count * CANDLE_PATTERN_SCORE
     )
+
     if "Three White Soldiers" in result["bullish"]:
         result["score"] += CANDLE_STRONG_PATTERN_SCORE
     if "Three Black Crows" in result["bearish"]:
@@ -961,9 +1089,11 @@ def detect_candlestick_patterns(candles):
     all_patterns = (
         result["bullish"] + result["bearish"] + result["neutral"]
     )
+
     result["display"] = (
         " | ".join(all_patterns) if all_patterns else "No pattern"
     )
+
     return result
 
 
@@ -974,6 +1104,7 @@ def detect_candlestick_patterns(candles):
 def analyze_candles(candles):
     closes = [x["close"] for x in candles]
     volumes = [x["volume"] for x in candles]
+
     if len(closes) < 60:
         raise ValueError("Insufficient 5-minute candles")
 
@@ -987,9 +1118,11 @@ def analyze_candles(candles):
         sum(previous_volumes) / len(previous_volumes)
         if previous_volumes else 0.0
     )
+
     volume_ratio = (
         volumes[-1] / average_volume if average_volume > 0 else 0.0
     )
+
     macd_line, macd_signal, macd_histogram = macd_details(closes)
 
     return {
@@ -1018,6 +1151,7 @@ def calculate_signal(
     five, imbalance, funding, oi_change, candle_patterns=None
 ):
     weights = get_learning_weights()
+
     candle_patterns = candle_patterns or {
         "bullish": [], "bearish": [], "neutral": [],
         "score": 0, "signal": "NEUTRAL",
@@ -1110,6 +1244,7 @@ def calculate_signal(
             short_score += 2 * weights["open_interest"]
 
     candle_score = number(candle_patterns.get("score"))
+
     if candle_score > 0:
         long_score += candle_score
     elif candle_score < 0:
@@ -1125,6 +1260,7 @@ def calculate_signal(
         and five["adx"] >= 16
         and five["volume_ratio"] >= 1.0
     )
+
     short_confirmed = (
         SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX
         and five["ema9"] < five["ema21"]
@@ -1145,6 +1281,7 @@ def calculate_signal(
     ):
         signal = "LONG"
         entry_reason = "THREE RISING CANDLES + SCORE 60+"
+
     elif (
         three_direction == "SHORT"
         and short_score >= THREE_CANDLE_ENTRY_SCORE
@@ -1153,6 +1290,7 @@ def calculate_signal(
     ):
         signal = "SHORT"
         entry_reason = "THREE FALLING CANDLES + SCORE 60+"
+
     elif (
         long_score >= ENTRY_SCORE
         and long_score - short_score >= 12
@@ -1161,6 +1299,7 @@ def calculate_signal(
     ):
         signal = "LONG"
         entry_reason = "STANDARD LONG CONFIRMATION"
+
     elif (
         short_score >= ENTRY_SCORE
         and short_score - long_score >= 12
@@ -1200,12 +1339,14 @@ def get_wallet():
             coin="USDT"
         )
     )
+
     accounts = result.get("result", {}).get("list", [])
     if not accounts:
         raise RuntimeError("Bybit returned no unified account")
 
     account = accounts[0]
     coins = account.get("coin", [])
+
     usdt = next(
         (item for item in coins if item.get("coin") == "USDT"),
         {}
@@ -1215,14 +1356,17 @@ def get_wallet():
         usdt.get("walletBalance"),
         number(account.get("totalWalletBalance"))
     )
+
     equity = number(
         account.get("totalEquity"),
         number(account.get("totalWalletBalance"), wallet_balance)
     )
+
     available = number(
         account.get("totalAvailableBalance"),
         wallet_balance
     )
+
     return {
         "wallet_balance": wallet_balance,
         "equity": equity,
@@ -1244,32 +1388,30 @@ def ensure_hedge_and_leverage(symbol):
             )
         )
     except Exception as error:
-        # Bybit may reject mode changes if positions/orders exist.
-        # Verify the mode before allowing an order.
         log.warning(
             "Position mode switch response for %s: %s",
             symbol, str(error)[:160]
         )
 
-    try:
-        result = check_bybit_result(
-            private_api.get_positions(
-                category=CATEGORY,
-                symbol=symbol
-            )
+    result = check_bybit_result(
+        private_api.get_positions(
+            category=CATEGORY,
+            symbol=symbol
         )
-        rows = result.get("result", {}).get("list", [])
-        if rows:
-            indexes = {
-                int(number(row.get("positionIdx")))
-                for row in rows
-            }
-            if indexes and not indexes.issubset({1, 2}):
-                raise RuntimeError(
-                    "Bybit account is not confirmed in Hedge Mode"
-                )
-    except Exception:
-        raise
+    )
+
+    rows = result.get("result", {}).get("list", [])
+
+    if rows:
+        indexes = {
+            int(number(row.get("positionIdx")))
+            for row in rows
+        }
+
+        if indexes and not indexes.issubset({1, 2}):
+            raise RuntimeError(
+                "Bybit account is not confirmed in Hedge Mode"
+            )
 
     try:
         check_bybit_result(
@@ -1281,11 +1423,12 @@ def ensure_hedge_and_leverage(symbol):
             )
         )
     except Exception as error:
-        # An already-set leverage response is harmless; other errors
-        # are checked by reading the current position configuration.
         message = str(error).lower()
         if "not modified" not in message and "same" not in message:
-            log.warning("Set leverage response for %s: %s", symbol, error)
+            log.warning(
+                "Set leverage response for %s: %s",
+                symbol, str(error)[:180]
+            )
 
 
 def get_symbol_rules(symbol):
@@ -1295,6 +1438,7 @@ def get_symbol_rules(symbol):
             symbol=symbol
         )
     )
+
     rows = result.get("result", {}).get("list", [])
     if not rows:
         raise RuntimeError("Instrument information unavailable: " + symbol)
@@ -1318,8 +1462,12 @@ def get_exchange_positions():
         raise RuntimeError("Private Bybit API is not configured")
 
     result = check_bybit_result(
-        private_api.get_positions(category=CATEGORY, settleCoin="USDT")
+        private_api.get_positions(
+            category=CATEGORY,
+            settleCoin="USDT"
+        )
     )
+
     rows = result.get("result", {}).get("list", [])
     positions = []
 
@@ -1330,6 +1478,7 @@ def get_exchange_positions():
 
         side = "LONG" if row.get("side") == "Buy" else "SHORT"
         index = int(number(row.get("positionIdx")))
+
         if index not in (1, 2):
             raise RuntimeError(
                 "Non-hedge position detected; refusing live position sync"
@@ -1346,8 +1495,10 @@ def get_exchange_positions():
 
         symbol = row.get("symbol")
         current_price = number(row.get("markPrice"))
+
         if current_price <= 0:
             current_price = number(row.get("positionValue")) / size
+
         unrealized = number(row.get("unrealisedPnl"))
 
         positions.append({
@@ -1420,14 +1571,17 @@ def position_net_pnl(position, price):
 def account_totals():
     try:
         wallet = get_wallet()
+
         with lock:
             positions = [dict(p) for p in state["positions"]]
+
         unrealized = sum(
             number(p.get("unrealized_pnl")) for p in positions
         )
         used_margin = sum(
             number(p.get("margin")) for p in positions
         )
+
         return {
             "balance": round(wallet["wallet_balance"], 4),
             "unrealized": round(unrealized, 4),
@@ -1437,17 +1591,21 @@ def account_totals():
                 wallet["available_balance"], 4
             )
         }
+
     except Exception:
         log.exception("Could not read live account totals")
+
         with lock:
             balance = number(state["balance"])
             positions = [dict(p) for p in state["positions"]]
+
         unrealized = sum(
             number(p.get("unrealized_pnl")) for p in positions
         )
         used_margin = sum(
             number(p.get("margin")) for p in positions
         )
+
         return {
             "balance": round(balance, 4),
             "unrealized": round(unrealized, 4),
@@ -1466,6 +1624,7 @@ def symbol_in_cooldown(symbol):
         closed_at = number(
             state["last_closed_by_symbol"].get(symbol)
         )
+
     return (
         closed_at > 0
         and time.time() - closed_at < COOLDOWN_SECONDS
@@ -1479,29 +1638,38 @@ def symbol_in_cooldown(symbol):
 def get_entry_block_reason(symbol, side, price):
     if side not in ("LONG", "SHORT"):
         return "Invalid trade direction"
+
     if price <= 0:
         return "Invalid entry price"
+
     if private_api is None:
         return "Bybit private API is not configured"
+
     if symbol_in_cooldown(symbol):
         with lock:
             closed_at = number(
                 state["last_closed_by_symbol"].get(symbol)
             )
+
         remaining = max(
             0,
             int(COOLDOWN_SECONDS - (time.time() - closed_at))
         )
+
         return f"Cooldown active: {remaining}s remaining"
 
     with lock:
         if not state["running"]:
             return "Trading is stopped"
+
         positions = [dict(p) for p in state["positions"]]
+
         if len(positions) >= MAX_POSITIONS:
             return f"Maximum positions reached: {MAX_POSITIONS}"
+
         if any(p.get("symbol") == symbol for p in positions):
             return "Position already open for this symbol"
+
         if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
             return "Daily loss limit reached"
 
@@ -1512,11 +1680,13 @@ def get_entry_block_reason(symbol, side, price):
 
         if balance <= 0:
             return "Account equity is zero or negative"
+
         if available_balance <= 0:
             return "No available USDT balance"
 
         risk_amount = min(RISK_PER_TRADE, balance * 0.005)
         stop_distance = price * STOP_LOSS_PERCENT
+
         if stop_distance <= 0:
             return "Invalid stop-loss distance"
 
@@ -1531,10 +1701,12 @@ def get_entry_block_reason(symbol, side, price):
             return "Insufficient balance for minimum $8 position"
 
         quantity = min(quantity, max_notional / price)
+
         if quantity <= 0 or quantity * price < MIN_TRADE_NOTIONAL:
             return "Position is below minimum $8 notional"
 
         margin = quantity * price / LEVERAGE
+
         if margin > available_balance:
             return "Insufficient available balance for margin"
 
@@ -1559,6 +1731,7 @@ def wait_for_live_position(symbol, side, timeout=12):
                 symbol=symbol
             )
         )
+
         for row in result.get("result", {}).get("list", []):
             if (
                 int(number(row.get("positionIdx"))) == expected_idx
@@ -1566,6 +1739,7 @@ def wait_for_live_position(symbol, side, timeout=12):
                 and number(row.get("size")) > 0
             ):
                 return row
+
         time.sleep(0.7)
 
     return None
@@ -1585,11 +1759,13 @@ def emergency_close_live(symbol, side, position_idx, quantity):
                 orderLinkId=("csai-close-" + uuid.uuid4().hex[:20])
             )
         )
+
         log.error(
             "EMERGENCY REDUCE-ONLY CLOSE SENT | %s | %s",
             symbol, side
         )
         return True
+
     except Exception:
         log.exception("EMERGENCY CLOSE FAILED | %s | %s", symbol, side)
         return False
@@ -1600,20 +1776,24 @@ def open_live_position(
 ):
     if side not in ("LONG", "SHORT") or price <= 0:
         return False, "Invalid live trade request"
+
     if private_api is None:
         return False, "Bybit private API is not configured"
 
     block_reason = get_entry_block_reason(symbol, side, price)
+
     if block_reason:
         return False, block_reason
 
     try:
         ensure_hedge_and_leverage(symbol)
+
         wallet = get_wallet()
         rules = get_symbol_rules(symbol)
 
         balance = wallet["equity"]
         available = wallet["available_balance"]
+
         risk_amount = min(RISK_PER_TRADE, balance * 0.005)
         stop_distance = price * STOP_LOSS_PERCENT
 
@@ -1624,16 +1804,20 @@ def open_live_position(
             balance * MAX_EQUITY_EXPOSURE,
             available * LEVERAGE
         )
+
         quantity = min(quantity, max_notional / price)
         quantity = decimal_floor(quantity, rules["qty_step"])
 
         min_notional = max(
             MIN_TRADE_NOTIONAL, rules["min_notional"]
         )
+
         if quantity < rules["min_qty"]:
             return False, "Calculated quantity is below Bybit minimum"
+
         if quantity * price < min_notional:
             return False, "Order is below Bybit minimum notional"
+
         if quantity * price / LEVERAGE > available:
             return False, "Insufficient available margin"
 
@@ -1653,16 +1837,18 @@ def open_live_position(
         )
 
         order_id = result.get("result", {}).get("orderId", "")
+
         log.info(
             "LIVE MARKET ORDER ACCEPTED | %s | %s | qty=%s | order=%s",
             side, symbol, quantity, order_id
         )
 
         filled_position = wait_for_live_position(symbol, side)
+
         if not filled_position:
             return False, (
                 "Order submitted but exchange position fill was not confirmed; "
-                "check Bybit order history"
+                "check Bybit order history and open positions"
             )
 
         entry = number(filled_position.get("avgPrice"), price)
@@ -1697,13 +1883,16 @@ def open_live_position(
                     slTriggerBy="MarkPrice"
                 )
             )
+
         except Exception:
             log.exception(
                 "Exchange TP/SL setup failed; attempting reduce-only close"
             )
+
             emergency_close_live(
                 symbol, side, position_idx, actual_qty
             )
+
             return False, "Exchange TP/SL failed; emergency close requested"
 
         live_position = {
@@ -1739,18 +1928,23 @@ def open_live_position(
         with lock:
             state["positions"] = [
                 p for p in state["positions"]
-                if not (
-                    p.get("symbol") == symbol
-                    and int(number(p.get("position_idx"))) == position_idx
-                )
+                if not position_matches(p, live_position)
             ]
+
+            state["pending_closed_positions"] = [
+                p for p in state["pending_closed_positions"]
+                if not position_matches(p, live_position)
+            ]
+
             state["positions"].append(live_position)
 
         save_state()
+
         log.info(
             "LIVE POSITION CONFIRMED | %s | %s | Entry %.8f | Qty %s | SL %.8f | TP %.8f",
             side, symbol, entry, actual_qty, stop_price, target_price
         )
+
         return True, "Live Bybit position opened with exchange TP/SL"
 
     except Exception as error:
@@ -1759,7 +1953,7 @@ def open_live_position(
 
 
 # ============================================================
-# LIVE POSITION CLOSE / EXCHANGE RECONCILIATION
+# LIVE POSITION CLOSE
 # ============================================================
 
 def close_live_position(position, reason="MANUAL CLOSE"):
@@ -1768,6 +1962,7 @@ def close_live_position(position, reason="MANUAL CLOSE"):
 
     symbol = position.get("symbol")
     side = position.get("side")
+
     position_idx = int(number(
         position.get("position_idx"), hedge_index(side)
     ))
@@ -1779,6 +1974,7 @@ def close_live_position(position, reason="MANUAL CLOSE"):
                 symbol=symbol
             )
         )
+
         exchange_position = next(
             (
                 row for row in result.get("result", {}).get("list", [])
@@ -1787,10 +1983,12 @@ def close_live_position(position, reason="MANUAL CLOSE"):
             ),
             None
         )
+
         if not exchange_position:
             return True
 
         quantity = number(exchange_position.get("size"))
+
         check_bybit_result(
             private_api.place_order(
                 category=CATEGORY,
@@ -1803,10 +2001,12 @@ def close_live_position(position, reason="MANUAL CLOSE"):
                 orderLinkId="csai-close-" + uuid.uuid4().hex[:20]
             )
         )
+
         log.info(
             "LIVE REDUCE-ONLY CLOSE SUBMITTED | %s | %s | %s",
             symbol, side, reason
         )
+
         return True
 
     except Exception:
@@ -1814,150 +2014,269 @@ def close_live_position(position, reason="MANUAL CLOSE"):
         return False
 
 
-def record_exchange_closed_trades():
-    if private_api is None:
+# ============================================================
+# CLOSED TRADE RECOVERY HELPERS
+# ============================================================
+
+def add_pending_position(position):
+    if not isinstance(position, dict):
         return
 
     with lock:
-        known = [dict(p) for p in state["positions"]]
+        for existing in state["pending_closed_positions"]:
+            if position_matches(existing, position):
+                # Preserve the richest metadata.
+                if not existing.get("feature_snapshot"):
+                    existing["feature_snapshot"] = position.get(
+                        "feature_snapshot", {}
+                    )
+                if not existing.get("opened"):
+                    existing["opened"] = position.get("opened", "")
+                return
 
-    for position in known:
-        symbol = position.get("symbol")
-        side = position.get("side")
-        position_idx = int(number(
-            position.get("position_idx"), hedge_index(side)
-        ))
+        state["pending_closed_positions"].append(dict(position))
+        state["pending_closed_positions"] = (
+            state["pending_closed_positions"][-MAX_PENDING_CLOSED:]
+        )
 
-        try:
-            result = check_bybit_result(
-                private_api.get_positions(
-                    category=CATEGORY,
-                    symbol=symbol
+
+def find_position_metadata(symbol, side, entry):
+    with lock:
+        candidates = (
+            [dict(p) for p in state["positions"]]
+            + [dict(p) for p in state["pending_closed_positions"]]
+        )
+
+    best = None
+    best_difference = None
+
+    for position in candidates:
+        if position.get("symbol") != symbol:
+            continue
+        if position.get("side") != side:
+            continue
+
+        old_entry = number(position.get("entry"))
+        if old_entry <= 0 or entry <= 0:
+            continue
+
+        difference = abs(old_entry - entry) / max(old_entry, entry)
+
+        if difference > 0.02:
+            continue
+
+        if best is None or difference < best_difference:
+            best = position
+            best_difference = difference
+
+    return best or {}
+
+
+def remove_pending_for_close(symbol, side, entry, closed_quantity):
+    with lock:
+        kept = []
+
+        for position in state["pending_closed_positions"]:
+            if (
+                position.get("symbol") == symbol
+                and position.get("side") == side
+            ):
+                old_entry = number(position.get("entry"))
+                old_qty = number(position.get("quantity"))
+
+                entry_matches = (
+                    old_entry > 0
+                    and entry > 0
+                    and abs(old_entry - entry) / max(old_entry, entry) <= 0.02
                 )
-            )
-            rows = result.get("result", {}).get("list", [])
-            still_open = any(
-                int(number(row.get("positionIdx"))) == position_idx
-                and number(row.get("size")) > 0
-                for row in rows
-            )
-            if still_open:
-                continue
 
+                quantity_matches = (
+                    old_qty <= 0
+                    or closed_quantity >= old_qty * 0.98
+                )
+
+                if entry_matches and quantity_matches:
+                    continue
+
+            kept.append(position)
+
+        state["pending_closed_positions"] = kept
+
+
+# ============================================================
+# BYBIT CLOSED PNL RECONCILIATION
+# ============================================================
+
+def record_exchange_closed_trades():
+    """
+    Recover closed trades directly from Bybit's closed-PnL endpoint.
+
+    Bybit closedPnl already includes trading fees and funding.
+    Therefore net PnL must NOT subtract openFee and closeFee again.
+
+    Bybit's closed-PnL side is the closing order side:
+      Sell closes a LONG.
+      Buy closes a SHORT.
+    """
+
+    if private_api is None:
+        return
+
+    for symbol in SYMBOLS:
+        try:
             closed_result = check_bybit_result(
                 private_api.get_closed_pnl(
                     category=CATEGORY,
                     symbol=symbol,
-                    limit=20
+                    limit=100
                 )
             )
+
             closed_rows = closed_result.get(
                 "result", {}
             ).get("list", [])
 
-            candidate = None
+            # Bybit returns recent closed-PnL rows.
             for row in closed_rows:
-                row_side = "LONG" if row.get("side") == "Buy" else "SHORT"
-                updated = str(row.get("updatedTime", ""))
-                key = f"{symbol}-{position_idx}-{updated}-{row.get('orderId','')}"
+                closing_side = row.get("side")
+
+                if closing_side == "Sell":
+                    position_side = "LONG"
+                elif closing_side == "Buy":
+                    position_side = "SHORT"
+                else:
+                    continue
+
+                key = exchange_close_key(symbol, row)
+
                 with lock:
-                    already = any(
+                    already_recorded = any(
                         t.get("exchange_close_id") == key
                         for t in state["history"]
                     )
-                if already or row_side != side:
+
+                if already_recorded:
                     continue
 
-                row_entry = number(row.get("avgEntryPrice"))
-                if row_entry > 0 and abs(
-                    row_entry - number(position.get("entry"))
-                ) / row_entry > 0.02:
-                    continue
+                entry = number(row.get("avgEntryPrice"))
+                exit_price = number(row.get("avgExitPrice"))
 
-                candidate = (row, key)
-                break
-
-            if candidate is None:
-                # The position is no longer on the exchange. Keep it
-                # out of the open-position list; closed-PnL history can
-                # be imported on the next polling pass if Bybit updates it.
-                with lock:
-                    state["positions"] = [
-                        p for p in state["positions"]
-                        if p.get("trade_id") != position.get("trade_id")
-                    ]
-                save_state()
-                continue
-
-            row, key = candidate
-            entry = number(
-                row.get("avgEntryPrice"), number(position.get("entry"))
-            )
-            exit_price = number(row.get("avgExitPrice"))
-            quantity = number(row.get("qty"), number(position.get("quantity")))
-            closed_pnl = number(row.get("closedPnl"))
-            open_fee = number(row.get("openFee"))
-            close_fee = number(row.get("closeFee"))
-            fees = open_fee + close_fee
-            net = closed_pnl - fees
-            gross = closed_pnl
-
-            trade = {
-                "trade_id": uuid.uuid4().hex,
-                "exchange_close_id": key,
-                "status": "COMPLETED",
-                "symbol": symbol,
-                "side": side,
-                "entry": entry,
-                "exit": exit_price,
-                "quantity": quantity,
-                "notional": entry * quantity,
-                "leverage": number(position.get("leverage"), LEVERAGE),
-                "margin": number(position.get("margin")),
-                "gross_pnl": round(gross, 6),
-                "fees": round(fees, 6),
-                "pnl": round(net, 6),
-                "net_pnl": round(net, 6),
-                "reason": "BYBIT EXCHANGE TP/SL OR CLOSE",
-                "opened": position.get("opened", ""),
-                "closed": now_text(),
-                "feature_snapshot": dict(
-                    position.get("feature_snapshot", {})
+                quantity = number(
+                    row.get("closedSize"),
+                    number(row.get("qty"))
                 )
-            }
 
-            with lock:
-                if not any(
-                    t.get("exchange_close_id") == key
-                    for t in state["history"]
-                ):
-                    state["history"].insert(0, trade)
-                    state["history"] = state["history"][:MAX_HISTORY]
-                    state["daily_pnl"] += net
-                    state["last_closed_by_symbol"][symbol] = time.time()
-                state["positions"] = [
-                    p for p in state["positions"]
-                    if p.get("trade_id") != position.get("trade_id")
-                ]
-                if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
-                    state["running"] = False
+                if quantity <= 0:
+                    continue
 
-            save_state()
-            update_learning(trade)
+                if entry <= 0 or exit_price <= 0:
+                    continue
 
-            log.info(
-                "EXCHANGE TRADE RECORDED | %s | %s | NET %.6f",
-                symbol, side, net
-            )
+                closed_pnl = number(row.get("closedPnl"))
+                open_fee = number(row.get("openFee"))
+                close_fee = number(row.get("closeFee"))
+                fees = open_fee + close_fee
+
+                # IMPORTANT:
+                # Bybit closedPnl already accounts for fees/funding.
+                # Do not deduct fees a second time.
+                net = closed_pnl
+
+                # Estimate before trading fees. Funding remains included
+                # in closedPnl, so this is not a fully funding-adjusted gross.
+                gross = closed_pnl + fees
+
+                metadata = find_position_metadata(
+                    symbol, position_side, entry
+                )
+
+                timestamp_ms = close_timestamp_ms(row)
+                closed_text = close_time_text(timestamp_ms)
+
+                trade = {
+                    "trade_id": "bybit-" + key,
+                    "exchange_close_id": key,
+                    "exchange_updated_time": timestamp_ms,
+                    "status": "COMPLETED",
+                    "symbol": symbol,
+                    "side": position_side,
+                    "entry": entry,
+                    "exit": exit_price,
+                    "quantity": quantity,
+                    "notional": entry * quantity,
+                    "leverage": number(
+                        metadata.get("leverage"), LEVERAGE
+                    ),
+                    "margin": number(metadata.get("margin")),
+                    "gross_pnl": round(gross, 8),
+                    "fees": round(fees, 8),
+                    "pnl": round(net, 8),
+                    "net_pnl": round(net, 8),
+                    "reason": "BYBIT EXCHANGE CLOSED PNL",
+                    "opened": metadata.get("opened", ""),
+                    "closed": closed_text,
+                    "feature_snapshot": dict(
+                        metadata.get("feature_snapshot", {})
+                    )
+                }
+
+                added = False
+
+                with lock:
+                    if not any(
+                        t.get("exchange_close_id") == key
+                        for t in state["history"]
+                    ):
+                        state["history"].insert(0, trade)
+                        state["history"] = state["history"][:MAX_HISTORY]
+                        added = True
+
+                        # Only add a recovered trade to today's daily PnL
+                        # when its exchange timestamp is from today.
+                        close_day = (
+                            datetime.fromtimestamp(
+                                timestamp_ms / 1000, timezone.utc
+                            ).date()
+                            if timestamp_ms > 0
+                            else date.today()
+                        )
+
+                        if str(close_day) == state["daily_date"]:
+                            state["daily_pnl"] += net
+
+                        if timestamp_ms > 0:
+                            state["last_closed_by_symbol"][symbol] = (
+                                timestamp_ms / 1000
+                            )
+                        else:
+                            state["last_closed_by_symbol"][symbol] = (
+                                time.time()
+                            )
+
+                        if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
+                            state["running"] = False
+
+                remove_pending_for_close(
+                    symbol, position_side, entry, quantity
+                )
+
+                if added:
+                    save_state()
+                    update_learning(trade)
+
+                    log.info(
+                        "BYBIT CLOSED TRADE RECOVERED | %s | %s | NET %.8f | FEES %.8f",
+                        symbol, position_side, net, fees
+                    )
 
         except Exception:
             log.exception(
-                "Closed trade reconciliation failed for %s", symbol
+                "Closed PnL recovery failed for %s", symbol
             )
 
 
 # ============================================================
-# LIVE POSITION MONITOR - CORRECTED CLOSED-TRADE ORDER
+# LIVE POSITION MONITOR / RECONCILIATION
 # ============================================================
 
 def monitor_positions():
@@ -1965,37 +2284,65 @@ def monitor_positions():
         return
 
     try:
-        # FIX: Reconcile closed trades BEFORE replacing local positions.
-        # This preserves the previous local position data so closed
-        # positions can be matched against Bybit's closed-PnL records.
+        # Recover completed trades before refreshing open positions.
         record_exchange_closed_trades()
 
         exchange_positions = get_exchange_positions()
 
         with lock:
             old_positions = [dict(p) for p in state["positions"]]
+            pending_positions = [
+                dict(p) for p in state["pending_closed_positions"]
+            ]
 
-        # Update live positions from Bybit, not local simulated prices.
+        metadata_positions = old_positions + pending_positions
+
+        # Transfer old metadata onto the current Bybit live positions.
         for live in exchange_positions:
             old = next(
                 (
-                    p for p in old_positions
-                    if p.get("symbol") == live.get("symbol")
-                    and int(number(p.get("position_idx"))) ==
-                    int(number(live.get("position_idx")))
+                    p for p in metadata_positions
+                    if position_matches(p, live)
                 ),
                 None
             )
+
             if old:
                 live["opened"] = old.get("opened", "")
                 live["feature_snapshot"] = old.get(
                     "feature_snapshot", {}
                 )
 
+        # Any local position no longer present on Bybit is retained
+        # as pending metadata until the closed-PnL record is recovered.
+        for old in old_positions:
+            still_open = any(
+                position_matches(old, live)
+                for live in exchange_positions
+            )
+
+            if not still_open:
+                add_pending_position(old)
+
+        # Remove pending metadata for positions that Bybit confirms
+        # are open again. Their metadata has been transferred above.
         with lock:
+            remaining_pending = []
+
+            for pending in state["pending_closed_positions"]:
+                is_open = any(
+                    position_matches(pending, live)
+                    for live in exchange_positions
+                )
+
+                if not is_open:
+                    remaining_pending.append(pending)
+
+            state["pending_closed_positions"] = remaining_pending
             state["positions"] = exchange_positions
 
         wallet = get_wallet()
+
         with lock:
             state["balance"] = wallet["wallet_balance"]
             state["account_balance"] = wallet["wallet_balance"]
@@ -2003,8 +2350,13 @@ def monitor_positions():
 
         save_state()
 
+        # Run another closed-PnL pass after syncing, so newly pending
+        # positions can immediately receive their matching metadata.
+        record_exchange_closed_trades()
+
     except Exception:
         log.exception("Live position monitor failed")
+
         with lock:
             state["private_status"] = "LIVE SYNC ERROR"
 
@@ -2020,12 +2372,14 @@ def risk_check():
             number(p.get("unrealized_pnl"))
             for p in state["positions"]
         )
+
         total = realized + unrealized
 
         if total <= -DAILY_LOSS_LIMIT:
             state["running"] = False
             log.warning("DAILY LOSS LIMIT REACHED | %.4f", total)
             return False
+
     return True
 
 
@@ -2041,13 +2395,16 @@ def check_private_account():
 
     try:
         wallet = get_wallet()
+
         with lock:
             state["account_balance"] = wallet["wallet_balance"]
             state["balance"] = wallet["wallet_balance"]
             state["private_status"] = "CONNECTED - LIVE HEDGE MODE"
+
     except Exception:
         with lock:
             state["private_status"] = "CONNECTION FAILED"
+
         log.exception("Private account check failed")
 
     save_state()
@@ -2060,6 +2417,7 @@ def check_private_account():
 def scan_symbol(symbol):
     five_candles = get_candles(symbol, CANDLE_INTERVAL, 200)
     five = analyze_candles(five_candles)
+
     live_price = get_price(symbol)
     five["price"] = live_price
 
@@ -2103,7 +2461,9 @@ def scan_symbol(symbol):
         "hourly_trend": trend,
         **signal,
         "entry_status": "WAITING",
-        "entry_block_reason": signal.get("entry_reason", "No signal"),
+        "entry_block_reason": signal.get(
+            "entry_reason", "No signal"
+        ),
         "updated": now_text(),
         "data_error": None
     }
@@ -2112,12 +2472,16 @@ def scan_symbol(symbol):
         block_reason = get_entry_block_reason(
             symbol, signal["signal"], live_price
         )
+
         if block_reason:
             data["entry_status"] = "BLOCKED"
             data["entry_block_reason"] = block_reason
         else:
             data["entry_status"] = "READY"
-            data["entry_block_reason"] = "Live entry conditions approved"
+            data["entry_block_reason"] = (
+                "Live entry conditions approved"
+            )
+
     else:
         data["entry_status"] = "WAITING"
         data["entry_block_reason"] = signal.get(
@@ -2143,13 +2507,16 @@ def scan_symbol(symbol):
         if opened:
             data["entry_status"] = "OPENED"
             data["entry_block_reason"] = "Live Bybit position opened"
+
             log.info(
                 "LIVE ENTRY TRIGGERED | %s | %s | %s",
                 symbol, signal["signal"], signal.get("entry_reason")
             )
+
         else:
             data["entry_status"] = "BLOCKED"
             data["entry_block_reason"] = open_reason
+
             log.info(
                 "LIVE ENTRY BLOCKED | %s | %s | %s",
                 symbol, signal["signal"], open_reason
@@ -2166,7 +2533,7 @@ def scan_symbol(symbol):
 # ============================================================
 
 def background_worker():
-    log.info("CoinSentra V16.7 LIVE HEDGE worker started")
+    log.info("CoinSentra V16.8 LIVE HEDGE worker started")
     last_private_check = 0.0
 
     while True:
@@ -2179,14 +2546,20 @@ def background_worker():
             for symbol in SYMBOLS:
                 try:
                     scan_symbol(symbol)
+
                 except Exception as error:
                     log.exception("Scan failed for %s", symbol)
+
                     with lock:
-                        existing = dict(state["symbols"].get(symbol, {}))
+                        existing = dict(
+                            state["symbols"].get(symbol, {})
+                        )
+
                         existing["symbol"] = symbol
                         existing["data_error"] = str(error)[:180]
                         existing["entry_status"] = "SCAN ERROR"
                         existing["entry_block_reason"] = str(error)[:180]
+
                         state["symbols"][symbol] = existing
 
             risk_check()
@@ -2200,8 +2573,10 @@ def background_worker():
 
         except Exception:
             log.exception("Worker cycle failed")
+
             with lock:
                 state["last_error"] = "Worker cycle failed"
+
             save_state()
 
         if time.time() - last_private_check >= 300:
@@ -2214,14 +2589,17 @@ def background_worker():
 
 def start_worker_once():
     global worker_started
+
     with worker_lock:
         if worker_started:
             return
+
         thread = threading.Thread(
             target=background_worker,
             name="CoinSentraV16Worker",
             daemon=True
         )
+
         thread.start()
         worker_started = True
 
@@ -2239,18 +2617,23 @@ def trade_statistics():
     pnls = [number(t.get("pnl")) for t in trades]
     wins_list = [p for p in pnls if p > 0]
     losses_list = [p for p in pnls if p < 0]
+
     wins = len(wins_list)
     losses = len(losses_list)
     count = len(pnls)
+
     realized = sum(pnls)
     fees = sum(number(t.get("fees")) for t in trades)
+
     gross_wins = sum(wins_list)
     gross_losses = abs(sum(losses_list))
+
     profit_factor = (
         gross_wins / gross_losses
         if gross_losses
         else (gross_wins if gross_wins else 0)
     )
+
     average_win = gross_wins / wins if wins else 0
     average_loss = gross_losses / losses if losses else 0
 
@@ -2262,6 +2645,7 @@ def trade_statistics():
     for pnl in chronological:
         running_equity += pnl
         peak_equity = max(peak_equity, running_equity)
+
         if peak_equity > 0:
             drawdown = (
                 (peak_equity - running_equity) / peak_equity * 100
@@ -2286,6 +2670,7 @@ def trade_statistics():
 def learning_statistics():
     with lock:
         learning = copy.deepcopy(state["learning"])
+
     return {
         "enabled": learning["enabled"],
         "samples": learning["samples"],
@@ -2308,7 +2693,7 @@ HTML = """
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta charset="UTF-8">
-<title>CoinSentra Trading Brain V16.7 LIVE</title>
+<title>CoinSentra Trading Brain V16.8 LIVE</title>
 <style>
 *{box-sizing:border-box}
 body{background:#080d18;color:#e9efff;font-family:Arial;margin:0;padding:15px}
@@ -2341,7 +2726,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.7 | BYBIT MAINNET | LIVE HEDGE MODE | 5M INDICATORS + CANDLE PATTERNS | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.8 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS + CANDLE PATTERNS | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -2423,7 +2808,7 @@ th{color:#9bb0ce}
 
 <div class="card">
 <h2>COMPLETED TRADE HISTORY</h2>
-<div class="small">Closed exchange trades only.</div>
+<div class="small">Closed exchange trades only. Net PNL uses Bybit closedPnl without deducting trading fees twice.</div>
 <div class="scroll">
 <table>
 <thead><tr><th>CLOSED</th><th>COIN</th><th>SIDE</th><th>ENTRY</th><th>EXIT</th><th>GROSS PNL</th><th>FEES</th><th>NET PNL</th><th>REASON</th></tr></thead>
@@ -2433,15 +2818,15 @@ th{color:#9bb0ce}
 </div>
 
 <div class="card small">
-Version 16.7 LIVE | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
-5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-40<br>
+Version 16.8 LIVE | 12x leverage | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
+5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-45<br>
 Three consecutive rising/falling candles + score 60+ entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
 Maximum 3 positions | Minimum $8 notional<br>
 Stop loss 1.2% | Take profit 1.5%<br>
 60-second cooldown | Live Bybit mainnet trading<br>
 Hedge Mode | Exchange-side Mark Price TP/SL<br>
-Storage: Local JSON file<br>
+Storage: Local JSON file | Closed-trade recovery enabled<br>
 Last scan: <span id="last">Waiting</span><br>
 Last error: <span id="error">None</span>
 </div>
@@ -2540,6 +2925,7 @@ async function update(){
 
   let rows='';
   let details='';
+
   for(let s of Object.values(d.symbols)){
    rows+=`<tr>
    <td>${safe(s.symbol)}</td><td>${price(s.price)}</td>
@@ -2569,6 +2955,7 @@ async function update(){
   document.getElementById('indicators').innerHTML=details||'Waiting for data';
 
   let positionRows='';
+
   for(let p of d.positions){
    positionRows+=`<tr>
     <td>${safe(p.symbol)}</td><td>${safe(p.side)}</td>
@@ -2577,10 +2964,12 @@ async function update(){
     <td>${money(p.margin)}</td><td>${price(p.take_profit)}</td>
     <td>${price(p.stop_loss)}</td></tr>`;
   }
+
   document.getElementById('positions').innerHTML=
    positionRows||'<tr><td colspan="8">No open live positions</td></tr>';
 
   let historyRows='';
+
   for(let p of d.history){
    historyRows+=`<tr>
     <td>${safe(p.closed||'-')}</td><td>${safe(p.symbol)}</td>
@@ -2590,6 +2979,7 @@ async function update(){
     <td class="${pnlColor(p.pnl)}">${money(p.pnl)}</td>
     <td>${safe(p.reason)}</td></tr>`;
   }
+
   document.getElementById('history').innerHTML=
    historyRows||'<tr><td colspan="9">No completed trades yet</td></tr>';
 
@@ -2619,11 +3009,13 @@ def home():
 @app.route("/health")
 def health():
     start_worker_once()
+
     return jsonify({
         "status": "ok",
         "version": VERSION,
         "paper_trading": False,
         "trading_mode": "LIVE HEDGE MODE",
+        "leverage": LEVERAGE,
         "storage": "LOCAL JSON",
         "data_dir": DATA_DIR
     })
@@ -2633,6 +3025,7 @@ def health():
 @app.route("/status")
 def status():
     start_worker_once()
+
     with lock:
         return jsonify({
             "status": "ok",
@@ -2643,9 +3036,13 @@ def status():
             "symbols": state["symbols"],
             "scan_count": state["scan_count"],
             "open_positions": len(state["positions"]),
+            "pending_closed_positions": len(
+                state["pending_closed_positions"]
+            ),
             "completed_trades": len(state["history"]),
             "learning": state["learning"],
-            "trading_mode": "LIVE HEDGE MODE"
+            "trading_mode": "LIVE HEDGE MODE",
+            "leverage": LEVERAGE
         })
 
 
@@ -2656,13 +3053,13 @@ def api_data():
     with lock:
         positions = [dict(p) for p in state["positions"]]
         history = []
+
         for item in state["history"]:
             trade = clean_trade(item)
             if trade:
                 history.append(trade)
 
         symbols = copy.deepcopy(state["symbols"])
-        balance = number(state["balance"])
         daily_pnl = number(state["daily_pnl"])
         running = state["running"]
         last_scan = state["last_scan"]
@@ -2674,7 +3071,8 @@ def api_data():
 
     return jsonify({
         **totals,
-        "daily_pnl": round(daily_pnl + totals["unrealized"], 4),
+        # Daily PNL is realized only. Unrealized PNL is displayed separately.
+        "daily_pnl": round(daily_pnl, 4),
         "positions": positions,
         "history": history[:100],
         "symbols": symbols,
@@ -2685,7 +3083,8 @@ def api_data():
         "last_error": last_error,
         "stats": trade_statistics(),
         "learning": learning_statistics(),
-        "trading_mode": "LIVE HEDGE MODE"
+        "trading_mode": "LIVE HEDGE MODE",
+        "leverage": LEVERAGE
     })
 
 
@@ -2697,6 +3096,7 @@ def api_history():
             for item in state["history"]
             if (trade := clean_trade(item)) is not None
         ]
+
     return jsonify({
         "count": len(history),
         "history": history[:MAX_HISTORY],
@@ -2709,7 +3109,9 @@ def api_history():
 def stop():
     with lock:
         state["running"] = False
+
     saved = save_state()
+
     return jsonify({
         "status": "stopped",
         "saved": saved,
@@ -2727,11 +3129,13 @@ def start():
 
     try:
         wallet = get_wallet()
+
         if wallet["equity"] <= 0:
             return jsonify({
                 "status": "blocked",
                 "error": "Bybit account equity is zero or negative"
             }), 403
+
     except Exception as error:
         return jsonify({
             "status": "error",
@@ -2744,12 +3148,15 @@ def start():
                 "status": "blocked",
                 "error": "Daily loss limit reached"
             }), 403
+
         state["running"] = True
 
     saved = save_state()
+
     if not saved:
         with lock:
             state["running"] = False
+
         return jsonify({
             "status": "error",
             "error": "Could not save state. Trading remains stopped."
@@ -2770,6 +3177,7 @@ recover_learning()
 
 if __name__ == "__main__":
     start_worker_once()
+
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 8080)),
