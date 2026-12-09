@@ -17,6 +17,7 @@ from pybit.unified_trading import HTTP
 # BYBIT MAINNET | LIVE HEDGE MODE | RENDER | LOCAL JSON
 # CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
+# LIVE MOMENTUM SCORE | UPDATED RSI RANGES
 # ============================================================
 
 VERSION = "16.8-LIVE"
@@ -41,9 +42,9 @@ THREE_CANDLE_ENTRY_SCORE = 60
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
-LONG_RSI_MAX = 75
-SHORT_RSI_MIN = 25
-SHORT_RSI_MAX = 45
+LONG_RSI_MAX = 80
+SHORT_RSI_MIN = 20
+SHORT_RSI_MAX = 40
 
 STOP_LOSS_PERCENT = 0.012
 TAKE_PROFIT_PERCENT = 0.015
@@ -52,6 +53,14 @@ FEE_RATE = 0.00055
 PAPER_TRADING = False
 MAX_HISTORY = 500
 MAX_PENDING_CLOSED = 300
+
+# Live momentum score adjustment.
+# Maximum adjustment in either direction is 12 points.
+LIVE_MOMENTUM_MAX_SCORE = 12
+LIVE_MOMENTUM_ATR_MULTIPLIER = 25.0
+LIVE_EMA9_BONUS = 3
+LIVE_EMA21_BONUS = 2
+LIVE_OPPOSITE_SCORE_REDUCTION = 0.35
 
 LEARNING_FEATURES = [
     "trend_fast", "trend_slow", "rsi", "macd",
@@ -351,8 +360,6 @@ def load_state():
         return
 
     with lock:
-        # Saved live positions are retained as metadata until Bybit
-        # confirms which positions are actually still open.
         saved_positions = [
             p for p in loaded.get("positions", [])
             if isinstance(p, dict)
@@ -895,9 +902,7 @@ def adx_approx(candles, period=14):
         ) / period
 
     return adx_value
-
-
-# ============================================================
+    # ============================================================
 # THREE-CANDLE DIRECTION
 # ============================================================
 
@@ -1127,6 +1132,7 @@ def analyze_candles(candles):
 
     return {
         "price": closes[-1],
+        "last_close": closes[-1],
         "ema9": e9,
         "ema21": e21,
         "ema50": e50,
@@ -1141,6 +1147,54 @@ def analyze_candles(candles):
         "adx": adx_approx(candles, 14),
         "atr": atr(candles, 14)
     }
+
+
+# ============================================================
+# LIVE MOMENTUM SCORE
+# ============================================================
+
+def calculate_live_momentum(five):
+    """
+    Measures current live price movement against the last completed
+    5-minute close, with EMA9 and EMA21 position as confirmation.
+
+    This affects the displayed directional scores. It does not replace
+    the existing entry confirmation rules.
+    """
+
+    live_price = number(five.get("price"))
+    last_close = number(five.get("last_close"))
+    ema9_value = number(five.get("ema9"))
+    ema21_value = number(five.get("ema21"))
+    atr_value = number(five.get("atr"))
+
+    if live_price <= 0 or last_close <= 0:
+        return 0, 0.0
+
+    if atr_value <= 0:
+        atr_value = max(live_price * 0.001, 1e-12)
+
+    move_atr = (live_price - last_close) / atr_value
+
+    raw_score = move_atr * LIVE_MOMENTUM_ATR_MULTIPLIER
+
+    if live_price > ema9_value:
+        raw_score += LIVE_EMA9_BONUS
+    elif live_price < ema9_value:
+        raw_score -= LIVE_EMA9_BONUS
+
+    if live_price > ema21_value:
+        raw_score += LIVE_EMA21_BONUS
+    elif live_price < ema21_value:
+        raw_score -= LIVE_EMA21_BONUS
+
+    momentum_score = int(round(clamp(
+        raw_score,
+        -LIVE_MOMENTUM_MAX_SCORE,
+        LIVE_MOMENTUM_MAX_SCORE
+    )))
+
+    return momentum_score, move_atr
 
 
 # ============================================================
@@ -1250,6 +1304,27 @@ def calculate_signal(
     elif candle_score < 0:
         short_score += abs(candle_score)
 
+    # Live price momentum adjustment. This is recalculated every scan.
+    live_momentum_score, live_move_atr = calculate_live_momentum(five)
+
+    if live_momentum_score > 0:
+        long_score += live_momentum_score
+        short_score = max(
+            0,
+            short_score - (
+                live_momentum_score * LIVE_OPPOSITE_SCORE_REDUCTION
+            )
+        )
+    elif live_momentum_score < 0:
+        short_score += abs(live_momentum_score)
+        long_score = max(
+            0,
+            long_score - (
+                abs(live_momentum_score)
+                * LIVE_OPPOSITE_SCORE_REDUCTION
+            )
+        )
+
     long_score = min(100, round(long_score))
     short_score = min(100, round(short_score))
 
@@ -1312,6 +1387,8 @@ def calculate_signal(
     return {
         "long_score": long_score,
         "short_score": short_score,
+        "live_momentum_score": live_momentum_score,
+        "live_move_atr": round(live_move_atr, 3),
         "signal": signal,
         "entry_reason": entry_reason,
         "three_candle_direction": three_direction,
@@ -1459,7 +1536,7 @@ def get_symbol_rules(symbol):
 
 def get_exchange_positions():
     if private_api is None:
-        raise RuntimeError("Private Bybit API is not configured")
+        raise RuntimeError("Bybit private API is not configured")
 
     result = check_bybit_result(
         private_api.get_positions(
@@ -1714,9 +1791,7 @@ def get_entry_block_reason(symbol, side, price):
         return "Account check failed: " + str(error)[:140]
 
     return None
-
-
-# ============================================================
+    # ============================================================
 # LIVE ORDER EXECUTION
 # ============================================================
 
@@ -2025,7 +2100,6 @@ def add_pending_position(position):
     with lock:
         for existing in state["pending_closed_positions"]:
             if position_matches(existing, position):
-                # Preserve the richest metadata.
                 if not existing.get("feature_snapshot"):
                     existing["feature_snapshot"] = position.get(
                         "feature_snapshot", {}
@@ -2136,7 +2210,6 @@ def record_exchange_closed_trades():
                 "result", {}
             ).get("list", [])
 
-            # Bybit returns recent closed-PnL rows.
             for row in closed_rows:
                 closing_side = row.get("side")
 
@@ -2177,7 +2250,6 @@ def record_exchange_closed_trades():
                 close_fee = number(row.get("closeFee"))
                 fees = open_fee + close_fee
 
-                # IMPORTANT:
                 # Bybit closedPnl already accounts for fees/funding.
                 # Do not deduct fees a second time.
                 net = closed_pnl
@@ -2231,8 +2303,6 @@ def record_exchange_closed_trades():
                         state["history"] = state["history"][:MAX_HISTORY]
                         added = True
 
-                        # Only add a recovered trade to today's daily PnL
-                        # when its exchange timestamp is from today.
                         close_day = (
                             datetime.fromtimestamp(
                                 timestamp_ms / 1000, timezone.utc
@@ -2284,7 +2354,6 @@ def monitor_positions():
         return
 
     try:
-        # Recover completed trades before refreshing open positions.
         record_exchange_closed_trades()
 
         exchange_positions = get_exchange_positions()
@@ -2297,7 +2366,6 @@ def monitor_positions():
 
         metadata_positions = old_positions + pending_positions
 
-        # Transfer old metadata onto the current Bybit live positions.
         for live in exchange_positions:
             old = next(
                 (
@@ -2313,8 +2381,6 @@ def monitor_positions():
                     "feature_snapshot", {}
                 )
 
-        # Any local position no longer present on Bybit is retained
-        # as pending metadata until the closed-PnL record is recovered.
         for old in old_positions:
             still_open = any(
                 position_matches(old, live)
@@ -2324,8 +2390,6 @@ def monitor_positions():
             if not still_open:
                 add_pending_position(old)
 
-        # Remove pending metadata for positions that Bybit confirms
-        # are open again. Their metadata has been transferred above.
         with lock:
             remaining_pending = []
 
@@ -2350,8 +2414,6 @@ def monitor_positions():
 
         save_state()
 
-        # Run another closed-PnL pass after syncing, so newly pending
-        # positions can immediately receive their matching metadata.
         record_exchange_closed_trades()
 
     except Exception:
@@ -2411,7 +2473,7 @@ def check_private_account():
 
 
 # ============================================================
-# SCANNER - 5M ONLY
+# SCANNER - 5M ONLY + LIVE MOMENTUM
 # ============================================================
 
 def scan_symbol(symbol):
@@ -2419,6 +2481,11 @@ def scan_symbol(symbol):
     five = analyze_candles(five_candles)
 
     live_price = get_price(symbol)
+
+    # Keep the last completed candle close separately.
+    five["last_close"] = five["price"]
+
+    # Use the current live Bybit price for the momentum calculation.
     five["price"] = live_price
 
     candle_patterns = detect_candlestick_patterns(five_candles)
@@ -2436,6 +2503,14 @@ def scan_symbol(symbol):
         else "BEARISH"
         if five["ema9"] < five["ema21"] and five["ema21"] < five["ema50"]
         else "MIXED"
+    )
+
+    live_momentum = (
+        "BULLISH"
+        if signal["live_momentum_score"] > 0
+        else "BEARISH"
+        if signal["live_momentum_score"] < 0
+        else "NEUTRAL"
     )
 
     data = {
@@ -2459,6 +2534,7 @@ def scan_symbol(symbol):
         "trend_5m": trend,
         "trend_15m": trend,
         "hourly_trend": trend,
+        "live_momentum": live_momentum,
         **signal,
         "entry_status": "WAITING",
         "entry_block_reason": signal.get(
@@ -2819,7 +2895,8 @@ th{color:#9bb0ce}
 
 <div class="card small">
 Version 16.8 LIVE | 12x leverage | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
-5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-45<br>
+5-minute candles only | LONG RSI 50-80 | SHORT RSI 20-40<br>
+Live momentum score recalculated every 30-second scan<br>
 Three consecutive rising/falling candles + score 60+ entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
 Maximum 3 positions | Minimum $8 notional<br>
@@ -2943,6 +3020,8 @@ async function update(){
    Orderbook ${s.orderbook_imbalance??'-'} |
    Funding ${s.funding??'-'} |
    OI ${s.oi_change??'-'}% |
+   LIVE MOMENTUM ${safe(s.live_momentum||'NEUTRAL')}
+   (${s.live_momentum_score??0} points; ${s.live_move_atr??0} ATR) |
    <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span> |
    THREE CANDLE: ${safe(s.three_candle_direction||'NONE')} |
    ENTRY: ${safe(s.entry_reason||'-')} |
@@ -3071,7 +3150,6 @@ def api_data():
 
     return jsonify({
         **totals,
-        # Daily PNL is realized only. Unrealized PNL is displayed separately.
         "daily_pnl": round(daily_pnl, 4),
         "positions": positions,
         "history": history[:100],
