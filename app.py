@@ -1,3 +1,4 @@
+
 import os
 import json
 import time
@@ -29,7 +30,7 @@ SYMBOLS = [
 CATEGORY = "linear"
 LEVERAGE = 8
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 10.0
+MIN_TRADE_NOTIONAL = 8.0
 DAILY_LOSS_LIMIT = 10.0
 START_BALANCE = 10000.0
 RISK_PER_TRADE = 3.0
@@ -1527,11 +1528,11 @@ def get_entry_block_reason(symbol, side, price):
         max_notional = min(max_notional, affordable_notional)
 
         if max_notional < MIN_TRADE_NOTIONAL:
-            return "Insufficient balance for minimum $100 position"
+            return "Insufficient balance for minimum $8 position"
 
         quantity = min(quantity, max_notional / price)
         if quantity <= 0 or quantity * price < MIN_TRADE_NOTIONAL:
-            return "Position is below minimum $100 notional"
+            return "Position is below minimum $8 notional"
 
         margin = quantity * price / LEVERAGE
         if margin > available_balance:
@@ -2436,7 +2437,7 @@ Version 16.7 LIVE | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br
 5-minute candles only | LONG RSI 50-75 | SHORT RSI 25-40<br>
 Three consecutive rising/falling candles + score 60+ entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
-Maximum 3 positions | Minimum $100 notional<br>
+Maximum 3 positions | Minimum $8 notional<br>
 Stop loss 1.2% | Take profit 1.5%<br>
 60-second cooldown | Live Bybit mainnet trading<br>
 Hedge Mode | Exchange-side Mark Price TP/SL<br>
