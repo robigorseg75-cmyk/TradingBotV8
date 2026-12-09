@@ -17,10 +17,11 @@ from pybit.unified_trading import HTTP
 # BYBIT MAINNET | LIVE HEDGE MODE | RENDER | LOCAL JSON
 # CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
-# LIVE MOMENTUM SCORE | UPDATED RSI RANGES
+# LIVE MOMENTUM SCORE | RSI6 ENTRY LOGIC
+# BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.8-LIVE"
+VERSION = "16.8-LIVE-BTC-RSI6"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -44,7 +45,7 @@ CANDLE_INTERVAL = "5"
 LONG_RSI_MIN = 50
 LONG_RSI_MAX = 80
 SHORT_RSI_MIN = 20
-SHORT_RSI_MAX = 40
+SHORT_RSI_MAX = 45
 
 STOP_LOSS_PERCENT = 0.012
 TAKE_PROFIT_PERCENT = 0.015
@@ -55,12 +56,15 @@ MAX_HISTORY = 500
 MAX_PENDING_CLOSED = 300
 
 # Live momentum score adjustment.
-# Maximum adjustment in either direction is 12 points.
 LIVE_MOMENTUM_MAX_SCORE = 12
 LIVE_MOMENTUM_ATR_MULTIPLIER = 25.0
 LIVE_EMA9_BONUS = 3
 LIVE_EMA21_BONUS = 2
 LIVE_OPPOSITE_SCORE_REDUCTION = 0.35
+
+# BTC direction score adjustment.
+BTC_DIRECTION_BONUS = 8
+BTC_OPPOSITE_REDUCTION = 4
 
 LEARNING_FEATURES = [
     "trend_fast", "trend_slow", "rsi", "macd",
@@ -267,6 +271,18 @@ state = {
     "private_status": "NOT CONFIGURED",
     "account_balance": None,
     "symbols": {},
+    "btc_market": {
+        "symbol": "BTCUSDT",
+        "direction": "NEUTRAL",
+        "price": 0.0,
+        "rsi6": 50.0,
+        "rsi14": 50.0,
+        "ema9": 0.0,
+        "ema21": 0.0,
+        "ema50": 0.0,
+        "updated": None,
+        "data_error": "Waiting for first BTC scan"
+    },
     "scan_count": 0,
     "last_closed_by_symbol": {},
     "version": VERSION,
@@ -289,6 +305,7 @@ def state_snapshot():
             "private_status": state["private_status"],
             "account_balance": state["account_balance"],
             "symbols": state["symbols"],
+            "btc_market": state["btc_market"],
             "scan_count": state["scan_count"],
             "last_closed_by_symbol": state["last_closed_by_symbol"],
             "version": VERSION,
@@ -397,6 +414,11 @@ def load_state():
 
         symbols = loaded.get("symbols", {})
         state["symbols"] = symbols if isinstance(symbols, dict) else {}
+
+        btc_market = loaded.get("btc_market", {})
+        if isinstance(btc_market, dict):
+            state["btc_market"].update(btc_market)
+
         state["scan_count"] = int(number(loaded.get("scan_count")))
 
         closed = loaded.get("last_closed_by_symbol", {})
@@ -902,7 +924,9 @@ def adx_approx(candles, period=14):
         ) / period
 
     return adx_value
-    # ============================================================
+
+
+# ============================================================
 # THREE-CANDLE DIRECTION
 # ============================================================
 
@@ -1137,6 +1161,7 @@ def analyze_candles(candles):
         "ema21": e21,
         "ema50": e50,
         "rsi": rsi(closes, 14),
+        "rsi6": rsi(closes, 6),
         "macd": macd_line,
         "macd_signal": macd_signal,
         "macd_histogram": macd_histogram,
@@ -1150,6 +1175,77 @@ def analyze_candles(candles):
 
 
 # ============================================================
+# BTC MARKET DIRECTION - 5 MINUTE ONLY
+# ============================================================
+
+def get_btc_market_context():
+    """
+    BTC is a market-direction filter only.
+    BTC is not added to SYMBOLS and is never traded by this bot.
+
+    Bullish:
+      EMA9 > EMA21 > EMA50 and RSI6 >= 50
+
+    Bearish:
+      EMA9 < EMA21 < EMA50 and RSI6 <= 50
+
+    Otherwise:
+      NEUTRAL
+    """
+
+    try:
+        candles = get_candles("BTCUSDT", CANDLE_INTERVAL, 200)
+        five = analyze_candles(candles)
+        live_price = get_price("BTCUSDT")
+
+        if (
+            five["ema9"] > five["ema21"]
+            and five["ema21"] > five["ema50"]
+            and five["rsi6"] >= 50
+        ):
+            direction = "BULLISH"
+
+        elif (
+            five["ema9"] < five["ema21"]
+            and five["ema21"] < five["ema50"]
+            and five["rsi6"] <= 50
+        ):
+            direction = "BEARISH"
+
+        else:
+            direction = "NEUTRAL"
+
+        return {
+            "symbol": "BTCUSDT",
+            "direction": direction,
+            "price": live_price,
+            "rsi6": round(five["rsi6"], 2),
+            "rsi14": round(five["rsi"], 2),
+            "ema9": round(five["ema9"], 8),
+            "ema21": round(five["ema21"], 8),
+            "ema50": round(five["ema50"], 8),
+            "updated": now_text(),
+            "data_error": None
+        }
+
+    except Exception as error:
+        log.exception("BTC market direction scan failed")
+
+        return {
+            "symbol": "BTCUSDT",
+            "direction": "NEUTRAL",
+            "price": 0.0,
+            "rsi6": 50.0,
+            "rsi14": 50.0,
+            "ema9": 0.0,
+            "ema21": 0.0,
+            "ema50": 0.0,
+            "updated": now_text(),
+            "data_error": str(error)[:180]
+        }
+
+
+# ============================================================
 # LIVE MOMENTUM SCORE
 # ============================================================
 
@@ -1157,9 +1253,6 @@ def calculate_live_momentum(five):
     """
     Measures current live price movement against the last completed
     5-minute close, with EMA9 and EMA21 position as confirmation.
-
-    This affects the displayed directional scores. It does not replace
-    the existing entry confirmation rules.
     """
 
     live_price = number(five.get("price"))
@@ -1175,7 +1268,6 @@ def calculate_live_momentum(five):
         atr_value = max(live_price * 0.001, 1e-12)
 
     move_atr = (live_price - last_close) / atr_value
-
     raw_score = move_atr * LIVE_MOMENTUM_ATR_MULTIPLIER
 
     if live_price > ema9_value:
@@ -1202,7 +1294,12 @@ def calculate_live_momentum(five):
 # ============================================================
 
 def calculate_signal(
-    five, imbalance, funding, oi_change, candle_patterns=None
+    five,
+    imbalance,
+    funding,
+    oi_change,
+    candle_patterns=None,
+    btc_context=None
 ):
     weights = get_learning_weights()
 
@@ -1211,6 +1308,9 @@ def calculate_signal(
         "score": 0, "signal": "NEUTRAL",
         "display": "No pattern", "three_candle_direction": None
     }
+
+    btc_context = btc_context or {"direction": "NEUTRAL"}
+    btc_direction = btc_context.get("direction", "NEUTRAL")
 
     long_score = 0.0
     short_score = 0.0
@@ -1230,10 +1330,11 @@ def calculate_signal(
         features["trend_slow"] = -1
         short_score += 12 * weights["trend_slow"]
 
-    if LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX:
+    # RSI6 is used for entry scoring.
+    if LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX:
         features["rsi"] = 1
         long_score += 8 * weights["rsi"]
-    elif SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX:
+    elif SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX:
         features["rsi"] = -1
         short_score += 8 * weights["rsi"]
 
@@ -1304,7 +1405,7 @@ def calculate_signal(
     elif candle_score < 0:
         short_score += abs(candle_score)
 
-    # Live price momentum adjustment. This is recalculated every scan.
+    # Live price momentum adjustment.
     live_momentum_score, live_move_atr = calculate_live_momentum(five)
 
     if live_momentum_score > 0:
@@ -1325,11 +1426,32 @@ def calculate_signal(
             )
         )
 
-    long_score = min(100, round(long_score))
-    short_score = min(100, round(short_score))
+    # BTC direction influence:
+    # BTC bullish favours LONG and reduces SHORT score.
+    # BTC bearish favours SHORT and reduces LONG score.
+    # Neutral BTC leaves normal altcoin scores unchanged.
+    btc_score_adjustment = 0
 
+    if btc_direction == "BULLISH":
+        long_score += BTC_DIRECTION_BONUS
+        short_score = max(
+            0, short_score - BTC_OPPOSITE_REDUCTION
+        )
+        btc_score_adjustment = BTC_DIRECTION_BONUS
+
+    elif btc_direction == "BEARISH":
+        short_score += BTC_DIRECTION_BONUS
+        long_score = max(
+            0, long_score - BTC_OPPOSITE_REDUCTION
+        )
+        btc_score_adjustment = -BTC_DIRECTION_BONUS
+
+    long_score = int(clamp(round(long_score), 0, 100))
+    short_score = int(clamp(round(short_score), 0, 100))
+
+    # RSI6 is required for all entry confirmations.
     long_confirmed = (
-        LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX
+        LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
         and five["ema9"] > five["ema21"]
         and five["ema21"] > five["ema50"]
         and five["adx"] >= 16
@@ -1337,7 +1459,7 @@ def calculate_signal(
     )
 
     short_confirmed = (
-        SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX
+        SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
         and five["ema9"] < five["ema21"]
         and five["ema21"] < five["ema50"]
         and five["adx"] >= 16
@@ -1352,19 +1474,19 @@ def calculate_signal(
         three_direction == "LONG"
         and long_score >= THREE_CANDLE_ENTRY_SCORE
         and long_score > short_score
-        and LONG_RSI_MIN <= five["rsi"] <= LONG_RSI_MAX
+        and LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
     ):
         signal = "LONG"
-        entry_reason = "THREE RISING CANDLES + SCORE 60+"
+        entry_reason = "THREE RISING CANDLES + RSI6 + SCORE 60+"
 
     elif (
         three_direction == "SHORT"
         and short_score >= THREE_CANDLE_ENTRY_SCORE
         and short_score > long_score
-        and SHORT_RSI_MIN <= five["rsi"] <= SHORT_RSI_MAX
+        and SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
     ):
         signal = "SHORT"
-        entry_reason = "THREE FALLING CANDLES + SCORE 60+"
+        entry_reason = "THREE FALLING CANDLES + RSI6 + SCORE 60+"
 
     elif (
         long_score >= ENTRY_SCORE
@@ -1373,7 +1495,7 @@ def calculate_signal(
         and five["price"] > five["ema21"]
     ):
         signal = "LONG"
-        entry_reason = "STANDARD LONG CONFIRMATION"
+        entry_reason = "STANDARD LONG CONFIRMATION - RSI6"
 
     elif (
         short_score >= ENTRY_SCORE
@@ -1382,13 +1504,15 @@ def calculate_signal(
         and five["price"] < five["ema21"]
     ):
         signal = "SHORT"
-        entry_reason = "STANDARD SHORT CONFIRMATION"
+        entry_reason = "STANDARD SHORT CONFIRMATION - RSI6"
 
     return {
         "long_score": long_score,
         "short_score": short_score,
         "live_momentum_score": live_momentum_score,
         "live_move_atr": round(live_move_atr, 3),
+        "btc_direction": btc_direction,
+        "btc_score_adjustment": btc_score_adjustment,
         "signal": signal,
         "entry_reason": entry_reason,
         "three_candle_direction": three_direction,
@@ -1455,7 +1579,6 @@ def ensure_hedge_and_leverage(symbol):
     if private_api is None:
         raise RuntimeError("Private Bybit API is not configured")
 
-    # Hedge mode = mode 3 for linear derivatives.
     try:
         check_bybit_result(
             private_api.switch_position_mode(
@@ -1791,7 +1914,9 @@ def get_entry_block_reason(symbol, side, price):
         return "Account check failed: " + str(error)[:140]
 
     return None
-    # ============================================================
+
+
+# ============================================================
 # LIVE ORDER EXECUTION
 # ============================================================
 
@@ -2255,7 +2380,7 @@ def record_exchange_closed_trades():
                 net = closed_pnl
 
                 # Estimate before trading fees. Funding remains included
-                # in closedPnl, so this is not a fully funding-adjusted gross.
+                # in closedPnl, so this is not fully funding-adjusted gross.
                 gross = closed_pnl + fees
 
                 metadata = find_position_metadata(
@@ -2413,7 +2538,6 @@ def monitor_positions():
             state["private_status"] = "CONNECTED - LIVE HEDGE MODE"
 
         save_state()
-
         record_exchange_closed_trades()
 
     except Exception:
@@ -2473,10 +2597,12 @@ def check_private_account():
 
 
 # ============================================================
-# SCANNER - 5M ONLY + LIVE MOMENTUM
+# SCANNER - 5M ONLY + RSI6 + BTC DIRECTION
 # ============================================================
 
-def scan_symbol(symbol):
+def scan_symbol(symbol, btc_context=None):
+    btc_context = btc_context or {"direction": "NEUTRAL"}
+
     five_candles = get_candles(symbol, CANDLE_INTERVAL, 200)
     five = analyze_candles(five_candles)
 
@@ -2485,7 +2611,7 @@ def scan_symbol(symbol):
     # Keep the last completed candle close separately.
     five["last_close"] = five["price"]
 
-    # Use the current live Bybit price for the momentum calculation.
+    # Use current live Bybit price for momentum calculation.
     five["price"] = live_price
 
     candle_patterns = detect_candlestick_patterns(five_candles)
@@ -2494,7 +2620,12 @@ def scan_symbol(symbol):
     oi_change = get_open_interest(symbol)
 
     signal = calculate_signal(
-        five, imbalance, funding, oi_change, candle_patterns
+        five,
+        imbalance,
+        funding,
+        oi_change,
+        candle_patterns,
+        btc_context
     )
 
     trend = (
@@ -2517,8 +2648,15 @@ def scan_symbol(symbol):
         "symbol": symbol,
         "price": live_price,
         "timeframe": "5m",
+
+        # RSI6 is the entry RSI.
+        "rsi6": round(five["rsi6"], 2),
+        "rsi6_5m": round(five["rsi6"], 2),
+
+        # RSI14 remains available for monitoring.
         "rsi": round(five["rsi"], 2),
         "rsi_5m": round(five["rsi"], 2),
+
         "macd": round(five["macd"], 8),
         "macd_signal": round(five["macd_signal"], 8),
         "macd_histogram": round(five["macd_histogram"], 8),
@@ -2532,10 +2670,17 @@ def scan_symbol(symbol):
         "funding": funding,
         "oi_change": round(oi_change, 3),
         "trend_5m": trend,
+
+        # Kept for dashboard compatibility; all calculations are 5m.
         "trend_15m": trend,
         "hourly_trend": trend,
+
         "live_momentum": live_momentum,
+        "btc_direction": signal["btc_direction"],
+        "btc_score_adjustment": signal["btc_score_adjustment"],
+
         **signal,
+
         "entry_status": "WAITING",
         "entry_block_reason": signal.get(
             "entry_reason", "No signal"
@@ -2609,7 +2754,7 @@ def scan_symbol(symbol):
 # ============================================================
 
 def background_worker():
-    log.info("CoinSentra V16.8 LIVE HEDGE worker started")
+    log.info("CoinSentra V16.8 LIVE BTC + RSI6 worker started")
     last_private_check = 0.0
 
     while True:
@@ -2619,9 +2764,16 @@ def background_worker():
             reset_daily()
             monitor_positions()
 
+            # Fetch BTC direction once per scan cycle.
+            # If it fails, use NEUTRAL and continue scanning altcoins.
+            btc_context = get_btc_market_context()
+
+            with lock:
+                state["btc_market"] = btc_context
+
             for symbol in SYMBOLS:
                 try:
-                    scan_symbol(symbol)
+                    scan_symbol(symbol, btc_context)
 
                 except Exception as error:
                     log.exception("Scan failed for %s", symbol)
@@ -2802,7 +2954,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.8 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS + CANDLE PATTERNS | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.8 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -2811,6 +2963,12 @@ th{color:#9bb0ce}
 <div class="card">Daily Net PNL<div class="big" id="daily">$0.00</div></div>
 <div class="card">Available Balance<div class="big" id="available">$0.00</div></div>
 <div class="card">Open Positions<div class="big" id="count">0 / 3</div></div>
+</div>
+
+<div class="card">
+<h2>BITCOIN MARKET DIRECTION - 5M</h2>
+<div class="big" id="btc-direction">WAITING</div>
+<div class="small" id="btc-details">Waiting for BTC market data...</div>
 </div>
 
 <div class="card">
@@ -2861,7 +3019,7 @@ th{color:#9bb0ce}
 <div id="scanner" class="small">WAITING FOR MARKET DATA</div>
 <div class="scroll">
 <table>
-<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>5M TREND</th><th>ENTRY STATUS</th></tr></thead>
+<thead><tr><th>COIN</th><th>PRICE</th><th>LONG</th><th>SHORT</th><th>SIGNAL</th><th>5M TREND</th><th>BTC</th><th>ENTRY STATUS</th></tr></thead>
 <tbody id="markets"></tbody>
 </table>
 </div>
@@ -2895,7 +3053,8 @@ th{color:#9bb0ce}
 
 <div class="card small">
 Version 16.8 LIVE | 12x leverage | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
-5-minute candles only | LONG RSI 50-80 | SHORT RSI 20-40<br>
+5-minute candles only | RSI6 LONG 50-80 | RSI6 SHORT 20-45 | RSI14 monitored<br>
+BTC 5-minute direction influences altcoin scores only; BTC is not traded<br>
 Live momentum score recalculated every 30-second scan<br>
 Three consecutive rising/falling candles + score 60+ entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
@@ -2970,6 +3129,24 @@ async function update(){
   document.getElementById('last').textContent=d.last_scan||'Waiting';
   document.getElementById('error').textContent=d.last_error||'None';
 
+  let btc=d.btc_market||{};
+  let btcDirection=btc.direction||'NEUTRAL';
+  document.getElementById('btc-direction').textContent=
+   'BTC '+btcDirection;
+
+  document.getElementById('btc-direction').className=
+   'big '+(btcDirection==='BULLISH'?'green':btcDirection==='BEARISH'?'red':'yellow');
+
+  document.getElementById('btc-details').textContent=
+   'Price: '+price(btc.price)+
+   ' | RSI6: '+(btc.rsi6??'-')+
+   ' | RSI14: '+(btc.rsi14??'-')+
+   ' | EMA9: '+price(btc.ema9)+
+   ' | EMA21: '+price(btc.ema21)+
+   ' | EMA50: '+price(btc.ema50)+
+   ' | Updated: '+(btc.updated||'Waiting')+
+   (btc.data_error?' | ERROR: '+btc.data_error:'');
+
   let s=d.stats;
   document.getElementById('completed').textContent=s.completed_count;
   document.getElementById('winrate').textContent=s.win_rate+'%';
@@ -3010,16 +3187,20 @@ async function update(){
    <td class="red">${s.short_score??0}</td>
    <td class="${color(s.signal)}">${safe(s.signal||'WAIT')}</td>
    <td>${safe(s.trend_5m||'-')}</td>
+   <td>${safe(s.btc_direction||'NEUTRAL')}</td>
    <td class="${entryClass(s.entry_status)}">${safe(s.entry_status||'WAITING')}</td></tr>`;
 
    details+=`<p><b>${safe(s.symbol)}</b> |
-   5M RSI ${s.rsi_5m??'-'} |
+   5M RSI6 ${s.rsi6_5m??s.rsi6??'-'} |
+   5M RSI14 ${s.rsi_5m??'-'} |
    5M ADX ${s.adx??'-'} |
    5M ATR ${price(s.atr)} |
    5M Volume ${s.volume_ratio??'-'}x |
    Orderbook ${s.orderbook_imbalance??'-'} |
    Funding ${s.funding??'-'} |
    OI ${s.oi_change??'-'}% |
+   BTC ${safe(s.btc_direction||'NEUTRAL')} |
+   BTC SCORE ${s.btc_score_adjustment??0} |
    LIVE MOMENTUM ${safe(s.live_momentum||'NEUTRAL')}
    (${s.live_momentum_score??0} points; ${s.live_move_atr??0} ATR) |
    <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span> |
@@ -3030,7 +3211,7 @@ async function update(){
    ${s.data_error?' | ERROR: '+safe(s.data_error):''}</p>`;
   }
 
-  document.getElementById('markets').innerHTML=rows||'<tr><td colspan="7">Waiting for market scan</td></tr>';
+  document.getElementById('markets').innerHTML=rows||'<tr><td colspan="8">Waiting for market scan</td></tr>';
   document.getElementById('indicators').innerHTML=details||'Waiting for data';
 
   let positionRows='';
@@ -3113,6 +3294,7 @@ def status():
             "last_scan": state["last_scan"],
             "last_error": state["last_error"],
             "symbols": state["symbols"],
+            "btc_market": state["btc_market"],
             "scan_count": state["scan_count"],
             "open_positions": len(state["positions"]),
             "pending_closed_positions": len(
@@ -3139,6 +3321,7 @@ def api_data():
                 history.append(trade)
 
         symbols = copy.deepcopy(state["symbols"])
+        btc_market = copy.deepcopy(state["btc_market"])
         daily_pnl = number(state["daily_pnl"])
         running = state["running"]
         last_scan = state["last_scan"]
@@ -3154,6 +3337,7 @@ def api_data():
         "positions": positions,
         "history": history[:100],
         "symbols": symbols,
+        "btc_market": btc_market,
         "running": running,
         "last_scan": last_scan,
         "private_status": private_status,
