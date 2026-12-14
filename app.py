@@ -248,7 +248,7 @@ def position_matches(a, b):
         return False
 
     entry_a = number(a.get("entry"))
-        entry_b = number(b.get("entry"))
+    entry_b = number(b.get("entry"))
 
     if entry_a > 0 and entry_b > 0:
         if abs(entry_a - entry_b) / max(entry_a, entry_b) > 0.02:
@@ -500,8 +500,6 @@ def load_state():
                 number(old_weights.get(key), 1.0),
                 LEARNING_MIN_WEIGHT,
                 LEARNING_MAX_WEIGHT
-            )                LEARNING_MIN_WEIGHT,
-                LEARNING_MAX_WEIGHT
             )
 
         if not isinstance(merged.get("processed_ids"), list):
@@ -750,7 +748,7 @@ def get_open_interest(symbol):
             return (
                 (values[-1] - values[-2])
                 / values[-2] * 100
-                            )
+            )
 
     except Exception:
         log.exception("Open interest error for %s", symbol)
@@ -999,7 +997,7 @@ def ema(values, period):
 def rsi(values, period=14):
     if len(values) < period + 1:
         return 50.0
-            gains = []
+    gains = []
     losses = []
 
     for i in range(1, len(values)):
@@ -1249,256 +1247,7 @@ def candle_parts(candle):
         "body_ratio": body / candle_range,
         "upper_ratio": max(0, upper_wick) / candle_range,
         "lower_ratio": max(0, lower_wick) / candle_range
-            gains = []
-    losses = []
-
-    for i in range(1, len(values)):
-        change = float(values[i]) - float(values[i - 1])
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-
-    for i in range(period, len(gains)):
-        avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
-        avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
-
-    if avg_loss <= 1e-14:
-        return 100.0 if avg_gain > 1e-14 else 50.0
-    if avg_gain <= 1e-14:
-        return 0.0
-
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def macd_details(values):
-    if len(values) < 35:
-        return 0.0, 0.0, 0.0
-
-    fast = ema_series(values, 12)
-    slow = ema_series(values, 26)
-    macd_values = []
-
-    for i in range(len(values)):
-        if fast[i] is not None and slow[i] is not None:
-            macd_values.append(fast[i] - slow[i])
-
-    if len(macd_values) < 9:
-        return 0.0, 0.0, 0.0
-
-    signal_values = ema_series(macd_values, 9)
-    line = number(macd_values[-1])
-    signal_line = number(signal_values[-1])
-
-    return line, signal_line, line - signal_line
-
-
-def macd(values):
-    return macd_details(values)[0]
-
-
-def bollinger(values, period=20, multiplier=2):
-    if len(values) < period:
-        return 0.0, 0.0, 0.0
-
-    subset = [float(x) for x in values[-period:]]
-    middle = sum(subset) / period
-    variance = sum((x - middle) ** 2 for x in subset) / period
-    deviation = math.sqrt(variance)
-
-    return (
-        middle + multiplier * deviation,
-        middle,
-        middle - multiplier * deviation
-    )
-
-
-def true_ranges(candles):
-    if not candles:
-        return []
-
-    ranges = [
-        max(0.0, candles[0]["high"] - candles[0]["low"])
-    ]
-
-    for i in range(1, len(candles)):
-        current = candles[i]
-        previous = candles[i - 1]
-        ranges.append(max(
-            current["high"] - current["low"],
-            abs(current["high"] - previous["close"]),
-            abs(current["low"] - previous["close"])
-        ))
-
-    return ranges
-
-
-def wilder_average(values, period):
-    if period <= 0 or len(values) < period:
-        return 0.0
-
-    average = sum(values[:period]) / period
-
-    for value in values[period:]:
-        average = (
-            average * (period - 1) + value
-        ) / period
-
-    return average
-
-
-def atr(candles, period=14):
-    ranges = true_ranges(candles)
-    if len(ranges) < period:
-        return 0.0
-    return wilder_average(ranges, period)
-
-
-def adx_approx(candles, period=14):
-    if len(candles) < (period * 2 + 1):
-        return 0.0
-
-    tr_values = []
-    plus_dm = []
-    minus_dm = []
-
-    for i in range(1, len(candles)):
-        current = candles[i]
-        previous = candles[i - 1]
-
-        up_move = current["high"] - previous["high"]
-        down_move = previous["low"] - current["low"]
-
-        plus_dm.append(
-            up_move if up_move > down_move and up_move > 0 else 0.0
-        )
-        minus_dm.append(
-            down_move if down_move > up_move and down_move > 0 else 0.0
-        )
-
-        tr_values.append(max(
-            current["high"] - current["low"],
-            abs(current["high"] - previous["close"]),
-            abs(current["low"] - previous["close"])
-        ))
-
-    if len(tr_values) < period * 2:
-        return 0.0
-
-    smoothed_tr = sum(tr_values[:period])
-    smoothed_plus = sum(plus_dm[:period])
-    smoothed_minus = sum(minus_dm[:period])
-    dx_values = []
-
-    def calculate_dx(tr, plus, minus):
-        if tr <= 1e-14:
-            return 0.0
-
-        plus_di = 100.0 * plus / tr
-        minus_di = 100.0 * minus / tr
-        denominator = plus_di + minus_di
-
-        if denominator <= 1e-14:
-            return 0.0
-
-        return 100.0 * abs(plus_di - minus_di) / denominator
-
-    dx_values.append(
-        calculate_dx(smoothed_tr, smoothed_plus, smoothed_minus)
-    )
-
-    for i in range(period, len(tr_values)):
-        smoothed_tr = (
-            smoothed_tr - smoothed_tr / period + tr_values[i]
-        )
-        smoothed_plus = (
-            smoothed_plus - smoothed_plus / period + plus_dm[i]
-        )
-        smoothed_minus = (
-            smoothed_minus - smoothed_minus / period + minus_dm[i]
-        )
-
-        dx_values.append(
-            calculate_dx(smoothed_tr, smoothed_plus, smoothed_minus)
-        )
-
-    if len(dx_values) < period:
-        return 0.0
-
-    adx_value = sum(dx_values[:period]) / period
-
-    for value in dx_values[period:]:
-        adx_value = (
-            adx_value * (period - 1) + value
-        ) / period
-
-    return adx_value
-
-
-# ============================================================
-# THREE-CANDLE DIRECTION
-# ============================================================
-
-def three_candle_direction(candles):
-    if len(candles) < 3:
-        return None
-
-    a, b, c = candles[-3:]
-
-    bullish = (
-        a["close"] > a["open"]
-        and b["close"] > b["open"]
-        and c["close"] > c["open"]
-        and b["close"] > a["close"]
-        and c["close"] > b["close"]
-    )
-
-    bearish = (
-        a["close"] < a["open"]
-        and b["close"] < b["open"]
-        and c["close"] < c["open"]
-        and b["close"] < a["close"]
-        and c["close"] < b["close"]
-    )
-
-    if bullish:
-        return "LONG"
-    if bearish:
-        return "SHORT"
-    return None
-
-
-# ============================================================
-# CANDLESTICK PATTERN RECOGNITION
-# ============================================================
-
-def candle_parts(candle):
-    open_price = candle["open"]
-    close_price = candle["close"]
-    high = candle["high"]
-    low = candle["low"]
-
-    body = abs(close_price - open_price)
-    candle_range = max(high - low, 1e-12)
-    upper_wick = high - max(open_price, close_price)
-    lower_wick = min(open_price, close_price) - low
-
-    return {
-        "body": body,
-        "range": candle_range,
-        "upper": max(0, upper_wick),
-        "lower": max(0, lower_wick),
-        "bullish": close_price > open_price,
-        "bearish": close_price < open_price,
-        "body_ratio": body / candle_range,
-        "upper_ratio": max(0, upper_wick) / candle_range,
-        "lower_ratio": max(0, lower_wick) / candle_range    }
+    }
 
 
 def detect_candlestick_patterns(candles):
@@ -1748,252 +1497,257 @@ def get_btc_market_context():
         return {
             "symbol": "BTCUSDT",
             "direction": "NEUTRAL",
-                        and long_confirmed
-        ):
-            signal = "LONG"
-            entry_reason = "Three bullish candles + early trend confirmation"
-
-    elif (
-        three_direction == "SHORT"
-        and short_score >= THREE_CANDLE_ENTRY_SCORE
-        and short_confirmed
-    ):
-        signal = "SHORT"
-        entry_reason = "Three bearish candles + early trend confirmation"
-
-    elif long_score >= ENTRY_SCORE and long_confirmed:
-        signal = "LONG"
-        entry_reason = "Early bullish trend + live momentum"
-
-    elif short_score >= ENTRY_SCORE and short_confirmed:
-        signal = "SHORT"
-        entry_reason = "Early bearish trend + live momentum"
-
-    if signal == "LONG" and btc_direction == "BEARISH":
-        entry_reason += " | BTC bearish (counter-trend)"
-    elif signal == "SHORT" and btc_direction == "BULLISH":
-        entry_reason += " | BTC bullish (counter-trend)"
-
-    if signal == "WAIT":
-        if not (
-            LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
-            or SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
-        ):
-            entry_reason = "RSI6 outside entry range"
-        elif not (
-            five["ema9"] > five["ema21"]
-            or five["ema9"] < five["ema21"]
-        ):
-            entry_reason = "EMA9/EMA21 direction unclear"
-        elif (
-            five["price"] <= five["ema9"]
-            and five["ema9"] > five["ema21"]
-        ):
-            entry_reason = "LONG waiting for price above EMA9"
-        elif (
-            five["price"] >= five["ema9"]
-            and five["ema9"] < five["ema21"]
-        ):
-            entry_reason = "SHORT waiting for price below EMA9"
-        elif five["adx"] < 12 and five["volume_ratio"] < 0.85:
-            entry_reason = "Waiting for trend strength or volume"
-        elif max(long_score, short_score) < ENTRY_SCORE:
-            entry_reason = (
-                f"Score below entry threshold "
-                f"({max(long_score, short_score)}/{ENTRY_SCORE})"
-            )
-
-    return {
-        "signal": signal,
-        "long_score": long_score,
-        "short_score": short_score,
-        "entry_reason": entry_reason,
-        "features": features,
-        "news_bias": news_bias,
-        "btc_direction": btc_direction,
-        "btc_score_adjustment": btc_score_adjustment,
-        "live_momentum_score": live_momentum_score,
-        "live_move_atr": round(live_move_atr, 3),
-        "long_confirmed": long_confirmed,
-        "short_confirmed": short_confirmed,
-    }
-
-
-# ============================================================
-# POSITION / ACCOUNT HELPERS
-# ============================================================
-
-def get_wallet_balance():
-    result = check_bybit_result(
-        private_api.get_wallet_balance(accountType="UNIFIED")
-    )
-    accounts = result.get("result", {}).get("list", [])
-    if not accounts:
-        raise RuntimeError("No wallet account returned")
-
-    account = accounts[0]
-    total_equity = number(account.get("totalEquity"))
-    total_wallet = number(account.get("totalWalletBalance"))
-    available = number(account.get("totalAvailableBalance"))
-
-    if total_equity <= 0 and total_wallet <= 0:
-        raise RuntimeError("Invalid wallet balance returned")
-
-    return {
-        "equity": total_equity or total_wallet,
-        "wallet_balance": total_wallet,
-        "available_balance": available,
-        "margin_balance": number(account.get("totalMarginBalance")),
-        "used_margin": number(account.get("totalInitialMargin")),
-        "unrealised_pnl": number(account.get("totalPerpUPL")),
-    }
-
-
-def get_instrument_info(symbol):
-    with instrument_lock:
-        cached = instrument_cache.get(symbol)
-        if cached and time.time() - cached["timestamp"] < 3600:
-            return cached["data"]
-
-    result = check_bybit_result(
-        public_api.get_instruments_info(
-            category=CATEGORY,
-            symbol=symbol
-        )
-    )
-    items = result.get("result", {}).get("list", [])
-    if not items:
-        raise RuntimeError(f"No instrument info for {symbol}")
-
-    info = items[0]
-    lot = info.get("lotSizeFilter", {})
-    price_filter = info.get("priceFilter", {})
-
-    data = {
-        "qty_step": number(lot.get("qtyStep"), 0.001),
-        "min_qty": number(lot.get("minOrderQty"), 0.001),
-        "max_qty": number(lot.get("maxOrderQty"), 0.0),
-        "min_notional": number(lot.get("minNotionalValue"), MIN_TRADE_NOTIONAL),
-        "tick_size": number(price_filter.get("tickSize"), 0.01),
-        "max_leverage": number(
-            info.get("leverageFilter", {}).get("maxLeverage"),
-            LEVERAGE
-        ),
-    }
-
-    with instrument_lock:
-        instrument_cache[symbol] = {
-            "timestamp": time.time(),
-            "data": data
+            "price": 0.0,
+            "rsi6": 50.0,
+            "rsi14": 50.0,
+            "ema9": 0.0,
+            "ema21": 0.0,
+            "ema50": 0.0,
+            "updated": now_text(),
+            "data_error": str(error)[:180]
         }
 
-    return data
 
+# ============================================================
+# LIVE MOMENTUM SCORE
+# ============================================================
 
-def round_step(value, step):
-    if step <= 0:
-        return float(value)
-    decimal_value = Decimal(str(value))
-    decimal_step = Decimal(str(step))
-    rounded = (
-        decimal_value / decimal_step
-    ).to_integral_value(rounding=ROUND_DOWN) * decimal_step
-    return float(rounded)
+def calculate_live_momentum(five):
+    """
+    Measures current live price movement against the last completed
+    5-minute close, with EMA9 and EMA21 position as confirmation.
+    """
 
+    live_price = number(five.get("price"))
+    last_close = number(five.get("last_close"))
+    ema9_value = number(five.get("ema9"))
+    ema21_value = number(five.get("ema21"))
+    atr_value = number(five.get("atr"))
 
-def format_quantity(symbol, quantity):
-    info = get_instrument_info(symbol)
-    quantity = round_step(quantity, info["qty_step"])
+    if live_price <= 0 or last_close <= 0:
+        return 0, 0.0
 
-    if info["max_qty"] > 0:
-        quantity = min(quantity, info["max_qty"])
+    if atr_value <= 0:
+        atr_value = max(live_price * 0.001, 1e-12)
 
-    if quantity < info["min_qty"]:
-        return 0.0
+    move_atr = (live_price - last_close) / atr_value
+    raw_score = move_atr * LIVE_MOMENTUM_ATR_MULTIPLIER
 
-    return quantity
+    if live_price > ema9_value:
+        raw_score += LIVE_EMA9_BONUS
+    elif live_price < ema9_value:
+        raw_score -= LIVE_EMA9_BONUS
 
+    if live_price > ema21_value:
+        raw_score += LIVE_EMA21_BONUS
+    elif live_price < ema21_value:
+        raw_score -= LIVE_EMA21_BONUS
 
-def format_price(symbol, price, side=None):
-    info = get_instrument_info(symbol)
-    tick = info["tick_size"]
+    momentum_score = int(round(clamp(
+        raw_score,
+        -LIVE_MOMENTUM_MAX_SCORE,
+        LIVE_MOMENTUM_MAX_SCORE
+    )))
 
-    if tick <= 0:
-        return float(price)
-
-    value = Decimal(str(price))
-    tick_decimal = Decimal(str(tick))
-
-    if side == "LONG":
-        rounded = (
-            value / tick_decimal
-        ).to_integral_value(rounding=ROUND_DOWN) * tick_decimal
-    elif side == "SHORT":
-        rounded = (
-            value / tick_decimal
-        ).to_integral_value(rounding=ROUND_DOWN) * tick_decimal
-    else:
-        rounded = (
-            value / tick_decimal
-        ).to_integral_value(rounding=ROUND_DOWN) * tick_decimal
-
-    return float(rounded)
+    return momentum_score, move_atr
 
 
 # ============================================================
-# LIVE POSITION HELPERS
+# SIGNAL ENGINE - ALL INDICATORS USE 5M
 # ============================================================
 
-def get_live_positions():
-    result = check_bybit_result(
-        private_api.get_positions(category=CATEGORY, settleCoin="USDT")
+def calculate_signal(
+    five,
+    imbalance,
+    funding,
+    oi_change,
+    candle_patterns=None,
+    btc_context=None,
+    news_bias=0
+):
+    weights = get_learning_weights()
+
+    candle_patterns = candle_patterns or {
+        "bullish": [], "bearish": [], "neutral": [],
+        "score": 0, "signal": "NEUTRAL",
+        "display": "No pattern", "three_candle_direction": None
+    }
+
+    btc_context = btc_context or {"direction": "NEUTRAL"}
+    btc_direction = btc_context.get("direction", "NEUTRAL")
+
+    long_score = 0.0
+    short_score = 0.0
+    features = {name: 0.0 for name in LEARNING_FEATURES}
+
+    if five["ema9"] > five["ema21"]:
+        features["trend_fast"] = 1
+        long_score += 14 * weights["trend_fast"]
+    elif five["ema9"] < five["ema21"]:
+        features["trend_fast"] = -1
+        short_score += 14 * weights["trend_fast"]
+
+    if five["ema21"] > five["ema50"]:
+        features["trend_slow"] = 1
+        long_score += 12 * weights["trend_slow"]
+    elif five["ema21"] < five["ema50"]:
+        features["trend_slow"] = -1
+        short_score += 12 * weights["trend_slow"]
+
+    # RSI6 is used for entry scoring.
+    if LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX:
+        features["rsi"] = 1
+        long_score += 8 * weights["rsi"]
+    elif SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX:
+        features["rsi"] = -1
+        short_score += 8 * weights["rsi"]
+
+    # MACD contributes to scoring but is never a mandatory gate.
+    if five["macd"] > 0:
+        features["macd"] = 1
+        long_score += 8 * weights["macd"]
+    elif five["macd"] < 0:
+        features["macd"] = -1
+        short_score += 8 * weights["macd"]
+
+    if five["volume_ratio"] >= 1.0:
+        if five["ema9"] > five["ema21"]:
+            features["volume"] = 1
+            long_score += 8 * weights["volume"]
+        elif five["ema9"] < five["ema21"]:
+            features["volume"] = -1
+            short_score += 8 * weights["volume"]
+
+    if imbalance > 0.10:
+        features["orderbook"] = 1
+        long_score += 5 * weights["orderbook"]
+    elif imbalance < -0.10:
+        features["orderbook"] = -1
+        short_score += 5 * weights["orderbook"]
+
+    if five["ema9"] > five["ema21"]:
+        features["confirmation"] = 1
+        long_score += 15 * weights["confirmation"]
+    elif five["ema9"] < five["ema21"]:
+        features["confirmation"] = -1
+        short_score += 15 * weights["confirmation"]
+
+    if five["ema9"] > five["ema21"] and five["ema21"] > five["ema50"]:
+        features["higher_timeframe"] = 1
+        long_score += 20 * weights["higher_timeframe"]
+    elif five["ema9"] < five["ema21"] and five["ema21"] < five["ema50"]:
+        features["higher_timeframe"] = -1
+        short_score += 20 * weights["higher_timeframe"]
+
+    if five["adx"] >= 16:
+        if five["ema9"] > five["ema21"]:
+            features["adx"] = 1
+            long_score += 6 * weights["adx"]
+        elif five["ema9"] < five["ema21"]:
+            features["adx"] = -1
+            short_score += 6 * weights["adx"]
+
+    if funding > 0.0005:
+        features["funding"] = -1
+        short_score += 2 * weights["funding"]
+    elif funding < -0.0005:
+        features["funding"] = 1
+        long_score += 2 * weights["funding"]
+
+    if oi_change > 0.2:
+        if five["ema9"] > five["ema21"]:
+            features["open_interest"] = 1
+            long_score += 2 * weights["open_interest"]
+        elif five["ema9"] < five["ema21"]:
+            features["open_interest"] = -1
+            short_score += 2 * weights["open_interest"]
+
+    candle_score = number(candle_patterns.get("score"))
+
+    if candle_score > 0:
+        long_score += candle_score
+    elif candle_score < 0:
+        short_score += abs(candle_score)
+
+    # Live price momentum adjustment.
+    live_momentum_score, live_move_atr = calculate_live_momentum(five)
+
+    if live_momentum_score > 0:
+        long_score += live_momentum_score
+        short_score = max(
+            0,
+            short_score - (
+                live_momentum_score * LIVE_OPPOSITE_SCORE_REDUCTION
+            )
+        )
+    elif live_momentum_score < 0:
+        short_score += abs(live_momentum_score)
+        long_score = max(
+            0,
+            long_score - (
+                abs(live_momentum_score)
+                * LIVE_OPPOSITE_SCORE_REDUCTION
+            )
+        )
+
+    # Coin-specific news bias is deliberately capped and secondary.
+    news_bias = int(clamp(number(news_bias), -NEWS_MAX_SCORE, NEWS_MAX_SCORE))
+    if news_bias > 0:
+        long_score += news_bias
+        short_score = max(0, short_score - news_bias * 0.5)
+    elif news_bias < 0:
+        short_score += abs(news_bias)
+        long_score = max(0, long_score - abs(news_bias) * 0.5)
+
+    # BTC direction influence:
+    # BTC bullish favours LONG and reduces SHORT score.
+    # BTC bearish favours SHORT and reduces LONG score.
+    # Neutral BTC leaves normal altcoin scores unchanged.
+    btc_score_adjustment = 0
+
+    if btc_direction == "BULLISH":
+        long_score += BTC_DIRECTION_BONUS
+        short_score = max(
+            0, short_score - BTC_OPPOSITE_REDUCTION
+        )
+        btc_score_adjustment = BTC_DIRECTION_BONUS
+
+    elif btc_direction == "BEARISH":
+        short_score += BTC_DIRECTION_BONUS
+        long_score = max(
+            0, long_score - BTC_OPPOSITE_REDUCTION
+        )
+        btc_score_adjustment = -BTC_DIRECTION_BONUS
+
+    long_score = int(clamp(round(long_score), 0, 100))
+    short_score = int(clamp(round(short_score), 0, 100))
+
+    # Earlier 5-minute entries:
+    # EMA9/EMA21 establishes immediate direction; EMA50 and ADX are
+    # supporting context rather than hard mandatory gates. This avoids
+    # waiting for a fully mature EMA stack after much of the move is gone.
+    long_confirmed = (
+        LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
+        and five["ema9"] > five["ema21"]
+        and five["price"] > five["ema9"]
+        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
     )
-    positions = result.get("result", {}).get("list", [])
-    live = []
 
-    for item in positions:
-        size = number(item.get("size"))
-        if size <= 0:
-            continue
+    short_confirmed = (
+        SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
+        and five["ema9"] < five["ema21"]
+        and five["price"] < five["ema9"]
+        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
+    )
 
-        side = item.get("side", "").upper()
-        if side not in ("BUY", "SELL"):
-            continue
+    signal = "WAIT"
+    entry_reason = "Waiting for early trend + momentum confirmation"
+    three_direction = candle_patterns.get("three_candle_direction")
 
-        live.append({
-            "symbol": item.get("symbol"),
-            "side": "LONG" if side == "BUY" else "SHORT",
-            "quantity": size,
-            "entry": number(item.get("avgPrice")),
-            "mark_price": number(item.get("markPrice")),
-            "unrealised_pnl": number(item.get("unrealisedPnl")),
-            "leverage": number(item.get("leverage")),
-            "position_idx": int(number(item.get("positionIdx"))),
-            "stop_loss": number(item.get("stopLoss")),
-            "take_profit": number(item.get("takeProfit")),
-            "updated_time": item.get("updatedTime"),
-        })
-
-    return live
-
-
-def position_key(symbol, side):
-    return f"{symbol}:{side}"
-
-
-def position_gross_pnl(position, price):
-    entry = number(position.get("entry"))
-    quantity = number(position.get("quantity"))
-    direction = 1 if position.get("side") == "LONG" else -1
-    return (price - entry) * quantity * direction
-
-
-def position_fees(position, price):
-    entry = number(position.get("entry"))
-    quantity = number(position.get("quantity"))
-    return (
-        entry * quantity + price * quantity
-                and long_score > short_score
+    if (
+        three_direction == "LONG"
+        and long_score >= THREE_CANDLE_ENTRY_SCORE
+        and long_score > short_score
         and LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
     ):
         signal = "LONG"
@@ -2111,8 +1865,7 @@ def ensure_hedge_and_leverage(symbol):
             "Position mode switch response for %s: %s",
             symbol, str(error)[:160]
         )
-
-    result = check_bybit_result(
+            result = check_bybit_result(
         private_api.get_positions(
             category=CATEGORY,
             symbol=symbol
@@ -2241,7 +1994,9 @@ def get_exchange_positions():
         })
 
     return positions
-    def refresh_account_state():
+
+
+def refresh_account_state():
     if private_api is None:
         with lock:
             state["private_status"] = "NOT CONFIGURED"
@@ -2490,7 +2245,8 @@ def open_live_position(
 
     if private_api is None:
         return False, "Bybit private API is not configured"
-            block_reason = get_entry_block_reason(symbol, side, price)
+
+    block_reason = get_entry_block_reason(symbol, side, price)
 
     if block_reason:
         return False, block_reason
@@ -2740,7 +2496,7 @@ def add_pending_position(position):
                 return
 
         state["pending_closed_positions"].append(dict(position))
-                state["pending_closed_positions"] = (
+        state["pending_closed_positions"] = (
             state["pending_closed_positions"][-MAX_PENDING_CLOSED:]
         )
 
@@ -2989,7 +2745,8 @@ def monitor_positions():
 
         exchange_positions = get_exchange_positions()
 
-        with lock:            old_positions = [dict(p) for p in state["positions"]]
+        with lock:
+            old_positions = [dict(p) for p in state["positions"]]
             pending_positions = [
                 dict(p) for p in state["pending_closed_positions"]
             ]
@@ -3107,7 +2864,6 @@ def check_private_account():
 
 def scan_symbol(symbol, btc_context=None):
     btc_context = btc_context or {"direction": "NEUTRAL"}
-
     five_candles = get_candles(symbol, CANDLE_INTERVAL, 200)
     five = analyze_candles(five_candles)
 
@@ -3239,7 +2995,7 @@ def scan_symbol(symbol, btc_context=None):
             log.info(
                 "LIVE ENTRY TRIGGERED | %s | %s | %s",
                 symbol, signal["signal"], signal.get("entry_reason")
-                            )
+            )
 
         else:
             data["entry_status"] = "BLOCKED"
@@ -3739,7 +3495,7 @@ async function update(){
   }
 
   document.getElementById('markets').innerHTML=rows||'<tr><td colspan="8">Waiting for market scan</td></tr>';
-    document.getElementById('indicators').innerHTML=details||'Waiting for data';
+  document.getElementById('indicators').innerHTML=details||'Waiting for data';
 
   let positionRows='';
 
@@ -3976,4 +3732,3 @@ if __name__ == "__main__":
         threaded=True
     )
         
-            
