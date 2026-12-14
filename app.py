@@ -4,10 +4,17 @@ import time
 import threading
 import logging
 import math
+import re
 import uuid
 import copy
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timezone, date
+from email.utils import parsedate_to_datetime
+from html import unescape
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
+from xml.etree import ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Flask, jsonify, render_template_string
 from pybit.unified_trading import HTTP
@@ -21,7 +28,7 @@ from pybit.unified_trading import HTTP
 # BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.8-LIVE-BTC-RSI6"
+VERSION = "16.8-LIVE-BTC-RSI6-NEWS-EARLY-ENTRY"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -39,7 +46,8 @@ RISK_PER_TRADE = 3.0
 MAX_EQUITY_EXPOSURE = 1.4
 
 SCAN_SECONDS = 20
-ENTRY_SCORE = 55
+ENTRY_SCORE = 50
+ENTRY_SCORE_GAP = 8
 THREE_CANDLE_ENTRY_SCORE = 60
 CANDLE_INTERVAL = "5"
 
@@ -83,6 +91,43 @@ LEARNING_RATE = 0.15
 CANDLE_PATTERN_SCORE = 8
 CANDLE_STRONG_PATTERN_SCORE = 10
 
+# News is a small score modifier only; it never creates a trade signal alone.
+NEWS_REFRESH_SECONDS = 240
+NEWS_MAX_AGE_HOURS = 36
+NEWS_MAX_ITEMS = 80
+NEWS_MAX_SCORE = 6
+NEWS_FEEDS = [
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("Decrypt", "https://decrypt.co/feed"),
+    ("The Block", "https://www.theblock.co/rss.xml"),
+    ("Bitcoin Magazine", "https://bitcoinmagazine.com/feed"),
+    ("CryptoSlate", "https://cryptoslate.com/feed/"),
+    ("Bitcoin.com News", "https://news.bitcoin.com/feed/"),
+    ("The Defiant", "https://thedefiant.io/feed"),
+]
+NEWS_POSITIVE = {
+    "approval", "approved", "adoption", "bullish", "突破", "breakout",
+    "partnership", "integration", "inflow", "surge", "rally", "record",
+    "upgrade", "launch", "growth", "gains", "etf inflow", "buying",
+    "accumulate", "accumulation", "listing", "funding secured"
+}
+NEWS_NEGATIVE = {
+    "hack", "hacked", "exploit", "lawsuit", "sued", "ban", "banned",
+    "crash", "selloff", "liquidation", "outflow", "fraud", "scam",
+    "breach", "bankruptcy", "investigation", "delist", "delisted",
+    "warning", "sanction", "attack", "stolen", "rug pull"
+}
+NEWS_SYMBOL_TERMS = {
+    "BTCUSDT": ("bitcoin", "btc"),
+    "ETHUSDT": ("ethereum", "ether", "eth"),
+    "XRPUSDT": ("xrp", "ripple"),
+    "SOLUSDT": ("solana", "sol"),
+    "SUIUSDT": ("sui",),
+    "ADAUSDT": ("cardano", "ada"),
+    "NEARUSDT": ("near protocol", "near"),
+}
+
 # ============================================================
 # ENVIRONMENT
 # ============================================================
@@ -108,6 +153,15 @@ app = Flask(__name__)
 lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
+
+news_lock = threading.RLock()
+news_cache = {
+    "items": [],
+    "last_refresh": None,
+    "last_refresh_ts": 0.0,
+    "last_error": None,
+    "source_count": 0,
+}
 
 # ============================================================
 # BYBIT MAINNET
@@ -393,8 +447,7 @@ def load_state():
             saved_pending + saved_positions
         )[-MAX_PENDING_CLOSED:]
 
-        state["balance"] = number(
-            loaded.get("balance"), START_BALANCE
+        state["balance"] = number(            loaded.get("balance"), START_BALANCE
         )
         state["history"] = [
             t for t in loaded.get("history", [])
@@ -700,6 +753,214 @@ def get_open_interest(symbol):
         log.exception("Open interest error for %s", symbol)
 
     return 0.0
+
+
+# ============================================================
+# CRYPTO NEWS - PUBLIC RSS/ATOM FEEDS
+# ============================================================
+
+def _xml_text(element, names):
+    for name in names:
+        found = element.find(name)
+        if found is None:
+            # Namespace-independent fallback.
+            found = next(
+                (child for child in list(element)
+                 if child.tag.split("}")[-1].lower() == name.lower()),
+                None
+            )
+        if found is not None and found.text:
+            return unescape(found.text).strip()
+    return ""
+
+
+def _parse_news_date(value):
+    if not value:
+        return datetime.now(timezone.utc)
+    try:
+        parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except Exception:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except Exception:
+            return datetime.now(timezone.utc)
+
+
+def _clean_news_text(value):
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = unescape(value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _fetch_news_feed(source, url):
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "CoinSentraAI/16.8 (+https://coinsentra-ai-2.onrender.com)",
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"
+        }
+    )
+    with urlopen(request, timeout=5) as response:
+        payload = response.read(1_500_000)
+    root = ET.fromstring(payload)
+
+    entries = []
+    for element in root.iter():
+        tag = element.tag.split("}")[-1].lower()
+        if tag not in ("item", "entry"):
+            continue
+
+        title = _xml_text(element, ("title",))
+        summary = _xml_text(
+            element, ("description", "summary", "content", "encoded")
+        )
+        published = (
+            _xml_text(element, ("pubDate", "published", "updated", "date"))
+        )
+        link = _xml_text(element, ("link",))
+        if not link:
+            for child in list(element):
+                if child.tag.split("}")[-1].lower() == "link":
+                    link = child.attrib.get("href", "")
+                    if link:
+                        break
+
+        if not title:
+            continue
+
+        published_dt = _parse_news_date(published)
+        age_hours = (
+            datetime.now(timezone.utc) - published_dt
+        ).total_seconds() / 3600.0
+        if age_hours < -2 or age_hours > NEWS_MAX_AGE_HOURS:
+            continue
+
+        entries.append({
+            "source": source,
+            "title": _clean_news_text(title)[:240],
+            "summary": _clean_news_text(summary)[:500],
+            "published": published_dt.isoformat(),
+            "age_hours": round(max(0.0, age_hours), 1),
+            "url": link[:1000],
+        })
+
+    return entries
+
+
+def refresh_news(force=False):
+    now = time.time()
+    with news_lock:
+        if (
+            not force
+            and now - news_cache["last_refresh_ts"] < NEWS_REFRESH_SECONDS
+        ):
+            return
+        news_cache["last_refresh_ts"] = now
+
+    collected = []
+    errors = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {
+            executor.submit(_fetch_news_feed, source, url): source
+            for source, url in NEWS_FEEDS
+        }
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                collected.extend(future.result())
+            except Exception as error:
+                errors.append(f"{source}: {str(error)[:100]}")
+
+    # Deduplicate similar headlines across providers.
+    unique = {}
+    for item in collected:
+        key = re.sub(r"[^a-z0-9]", "", item["title"].lower())
+        if key and key not in unique:
+            unique[key] = item
+
+    items = sorted(
+        unique.values(),
+        key=lambda item: item["published"],
+        reverse=True
+    )[:NEWS_MAX_ITEMS]
+
+    with news_lock:
+        if items:
+            news_cache["items"] = items
+            news_cache["last_refresh"] = now_text()
+            news_cache["source_count"] = len({
+                item["source"] for item in items
+            })            news_cache["last_error"] = (
+                "; ".join(errors[:3]) if errors else None
+            )
+        elif errors:
+            # Keep the last good cache if providers temporarily fail.
+            news_cache["last_error"] = "; ".join(errors[:4])
+
+
+def get_news_bias(symbol):
+    terms = NEWS_SYMBOL_TERMS.get(symbol, ())
+    if not terms:
+        return 0
+
+    now = datetime.now(timezone.utc)
+    positive = 0.0
+    negative = 0.0
+    with news_lock:
+        items = list(news_cache["items"])
+
+    for item in items:
+        published = _parse_news_date(item.get("published"))
+        age = max(0.0, (now - published).total_seconds() / 3600.0)
+        if age > NEWS_MAX_AGE_HOURS:
+            continue
+
+        text_value = (
+            item.get("title", "") + " " + item.get("summary", "")
+        ).lower()
+        if not any(
+            re.search(r"\b" + re.escape(term) + r"\b", text_value)
+            for term in terms
+        ):
+            continue
+
+        # Newer headlines carry more weight; generic headlines count less.
+        recency_weight = max(0.15, 1.0 - age / NEWS_MAX_AGE_HOURS)
+        positive_hits = sum(
+            1 for word in NEWS_POSITIVE
+            if re.search(r"\b" + re.escape(word) + r"\b", text_value)
+        )
+        negative_hits = sum(
+            1 for word in NEWS_NEGATIVE
+            if re.search(r"\b" + re.escape(word) + r"\b", text_value)
+        )
+        if positive_hits:
+            positive += min(2, positive_hits) * recency_weight
+        if negative_hits:
+            negative += min(2, negative_hits) * recency_weight
+
+    return int(round(clamp(
+        (positive - negative) * 2.0,
+        -NEWS_MAX_SCORE,
+        NEWS_MAX_SCORE
+    )))
+
+
+def news_snapshot():
+    with news_lock:
+        return {
+            "items": copy.deepcopy(news_cache["items"][:30]),
+            "last_refresh": news_cache["last_refresh"],
+            "last_error": news_cache["last_error"],
+            "source_count": news_cache["source_count"],
+            "refresh_seconds": NEWS_REFRESH_SECONDS,
+        }
 
 
 # ============================================================
@@ -1089,6 +1350,10 @@ def detect_candlestick_patterns(candles):
             and pc["body_ratio"] > 0.45
             and pd["body_ratio"] > 0.45
         ):
+            result["bearish"].append("Three Black Crows")            and pb["body_ratio"] > 0.45
+            and pc["body_ratio"] > 0.45
+            and pd["body_ratio"] > 0.45
+        ):
             result["bearish"].append("Three Black Crows")
 
     if p1["body_ratio"] <= 0.10:
@@ -1300,7 +1565,8 @@ def calculate_signal(
     funding,
     oi_change,
     candle_patterns=None,
-    btc_context=None
+    btc_context=None,
+    news_bias=0
 ):
     weights = get_learning_weights()
 
@@ -1427,6 +1693,15 @@ def calculate_signal(
             )
         )
 
+    # Coin-specific news bias is deliberately capped and secondary.
+    news_bias = int(clamp(number(news_bias), -NEWS_MAX_SCORE, NEWS_MAX_SCORE))
+    if news_bias > 0:
+        long_score += news_bias
+        short_score = max(0, short_score - news_bias * 0.5)
+    elif news_bias < 0:
+        short_score += abs(news_bias)
+        long_score = max(0, long_score - abs(news_bias) * 0.5)
+
     # BTC direction influence:
     # BTC bullish favours LONG and reduces SHORT score.
     # BTC bearish favours SHORT and reduces LONG score.
@@ -1450,25 +1725,26 @@ def calculate_signal(
     long_score = int(clamp(round(long_score), 0, 100))
     short_score = int(clamp(round(short_score), 0, 100))
 
-    # RSI6 is required for all entry confirmations.
+    # Earlier 5-minute entries:
+    # EMA9/EMA21 establishes immediate direction; EMA50 and ADX are
+    # supporting context rather than hard mandatory gates. This avoids
+    # waiting for a fully mature EMA stack after much of the move is gone.
     long_confirmed = (
         LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
         and five["ema9"] > five["ema21"]
-        and five["ema21"] > five["ema50"]
-        and five["adx"] >= 16
-        and five["volume_ratio"] >= 1.0
+        and five["price"] > five["ema9"]
+        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
     )
 
     short_confirmed = (
         SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
         and five["ema9"] < five["ema21"]
-        and five["ema21"] < five["ema50"]
-        and five["adx"] >= 16
-        and five["volume_ratio"] >= 1.0
+        and five["price"] < five["ema9"]
+        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
     )
 
     signal = "WAIT"
-    entry_reason = "Standard confirmation not met"
+    entry_reason = "Waiting for early trend + momentum confirmation"
     three_direction = candle_patterns.get("three_candle_direction")
 
     if (
@@ -1491,21 +1767,19 @@ def calculate_signal(
 
     elif (
         long_score >= ENTRY_SCORE
-        and long_score - short_score >= 12
+        and long_score - short_score >= ENTRY_SCORE_GAP
         and long_confirmed
-        and five["price"] > five["ema21"]
     ):
         signal = "LONG"
-        entry_reason = "STANDARD LONG CONFIRMATION - RSI6"
+        entry_reason = "EARLY LONG: EMA9>EMA21 + LIVE PRICE + RSI6 + SCORE"
 
     elif (
         short_score >= ENTRY_SCORE
-        and short_score - long_score >= 12
+        and short_score - long_score >= ENTRY_SCORE_GAP
         and short_confirmed
-        and five["price"] < five["ema21"]
     ):
         signal = "SHORT"
-        entry_reason = "STANDARD SHORT CONFIRMATION - RSI6"
+        entry_reason = "EARLY SHORT: EMA9<EMA21 + LIVE PRICE + RSI6 + SCORE"
 
     return {
         "long_score": long_score,
@@ -1514,6 +1788,7 @@ def calculate_signal(
         "live_move_atr": round(live_move_atr, 3),
         "btc_direction": btc_direction,
         "btc_score_adjustment": btc_score_adjustment,
+        "news_bias": news_bias,
         "signal": signal,
         "entry_reason": entry_reason,
         "three_candle_direction": three_direction,
@@ -1524,10 +1799,7 @@ def calculate_signal(
         "bullish_patterns": candle_patterns.get("bullish", []),
         "bearish_patterns": candle_patterns.get("bearish", []),
         "neutral_patterns": candle_patterns.get("neutral", [])
-    }
-
-
-# ============================================================
+    }# ============================================================
 # LIVE ACCOUNT AND HEDGE MODE
 # ============================================================
 
@@ -1893,12 +2165,12 @@ def get_entry_block_reason(symbol, side, price):
         notional = min(target_notional, max_notional)
 
         if notional < MIN_TRADE_NOTIONAL:
-            return "Insufficient balance for minimum $8 position"
+            return "Insufficient balance for minimum $6 position"
 
         quantity = notional / price
 
         if quantity <= 0 or quantity * price < MIN_TRADE_NOTIONAL:
-            return "Position is below minimum $8 notional"
+            return "Position is below minimum $6 notional"
 
         margin = quantity * price / LEVERAGE
 
@@ -1973,9 +2245,7 @@ def open_live_position(
         return False, "Invalid live trade request"
 
     if private_api is None:
-        return False, "Bybit private API is not configured"
-
-    block_reason = get_entry_block_reason(symbol, side, price)
+        return False, "Bybit private API is not configured"    block_reason = get_entry_block_reason(symbol, side, price)
 
     if block_reason:
         return False, block_reason
@@ -2424,8 +2694,7 @@ def record_exchange_closed_trades():
                                 timestamp_ms / 1000, timezone.utc
                             ).date()
                             if timestamp_ms > 0
-                            else date.today()
-                        )
+                            else date.today()                        )
 
                         if str(close_day) == state["daily_date"]:
                             state["daily_pnl"] += net
@@ -2609,6 +2878,7 @@ def scan_symbol(symbol, btc_context=None):
     imbalance = get_orderbook(symbol)
     funding = get_funding(symbol)
     oi_change = get_open_interest(symbol)
+    news_bias = get_news_bias(symbol)
 
     signal = calculate_signal(
         five,
@@ -2616,7 +2886,8 @@ def scan_symbol(symbol, btc_context=None):
         funding,
         oi_change,
         candle_patterns,
-        btc_context
+        btc_context,
+        news_bias
     )
 
     trend = (
@@ -2754,6 +3025,7 @@ def background_worker():
         try:
             reset_daily()
             monitor_positions()
+            refresh_news()
 
             # Fetch BTC direction once per scan cycle.
             # If it fails, use NEUTRAL and continue scanning altcoins.
@@ -2871,8 +3143,7 @@ def trade_statistics():
             )
             max_drawdown = max(max_drawdown, drawdown)
 
-    return {
-        "completed_count": count,
+    return {        "completed_count": count,
         "wins": wins,
         "losses": losses,
         "breakeven": count - wins - losses,
@@ -2912,7 +3183,7 @@ HTML = """
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta charset="UTF-8">
-<title>CoinSentra Trading Brain V16.8 LIVE</title>
+<title>CoinSentra Trading Brain V16.8 LIVE NEWS</title>
 <style>
 *{box-sizing:border-box}
 body{background:#080d18;color:#e9efff;font-family:Arial;margin:0;padding:15px}
@@ -2945,7 +3216,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.8 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.8 NEWS | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -2960,6 +3231,12 @@ th{color:#9bb0ce}
 <h2>BITCOIN MARKET DIRECTION - 5M</h2>
 <div class="big" id="btc-direction">WAITING</div>
 <div class="small" id="btc-details">Waiting for BTC market data...</div>
+</div>
+
+<div class="card">
+<h2>CRYPTO NEWS INTELLIGENCE</h2>
+<div class="small" id="news-status">Waiting for RSS news refresh...</div>
+<div id="news-items" class="small">News headlines will appear here.</div>
 </div>
 
 <div class="card">
@@ -3043,13 +3320,13 @@ th{color:#9bb0ce}
 </div>
 
 <div class="card small">
-Version 16.8 LIVE | 12x leverage | Corrected Wilder RSI, ATR and ADX + MACD signal/histogram<br>
+Version 16.8 LIVE NEWS | 12x leverage | Early 5m entries | Corrected Wilder RSI, ATR and ADX<br>
 5-minute candles only | RSI6 LONG 50-80 | RSI6 SHORT 20-45 | RSI14 monitored<br>
 BTC 5-minute direction influences altcoin scores only; BTC is not traded<br>
-Live momentum score recalculated every 30-second scan<br>
-Three consecutive rising/falling candles + score 60+ entry<br>
+Live momentum + news score refreshed on 20-second scan; RSS refresh every 4 minutes<br>
+Early entry: EMA9/EMA21 + live price + RSI6 + score 50, 8-point score lead<br>Three-candle confirmation remains as an alternate entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
-Maximum 3 positions | Minimum $8 notional<br>
+Maximum 3 positions | Exchange minimum notional applies<br>
 Stop loss 1.2% | Take profit 1.5%<br>
 60-second cooldown | Live Bybit mainnet trading<br>
 Hedge Mode | Exchange-side Mark Price TP/SL<br>
@@ -3138,6 +3415,18 @@ async function update(){
    ' | Updated: '+(btc.updated||'Waiting')+
    (btc.data_error?' | ERROR: '+btc.data_error:'');
 
+  let news=d.news||{};
+  document.getElementById('news-status').textContent=
+   'Sources: '+(news.source_count||0)+' | Updated: '+(news.last_refresh||'Waiting')+
+   (news.last_error?' | Some feeds unavailable':'');
+  let newsRows='';
+  for(let item of (news.items||[]).slice(0,15)){
+   newsRows+=`<p><b>${safe(item.source)}:</b> ${safe(item.title)}
+   <span class="small">(${safe(item.published||'')})</span></p>`;
+  }
+  document.getElementById('news-items').innerHTML=
+   newsRows||'No recent headlines received yet.';
+
   let s=d.stats;
   document.getElementById('completed').textContent=s.completed_count;
   document.getElementById('winrate').textContent=s.win_rate+'%';
@@ -3147,14 +3436,7 @@ async function update(){
   document.getElementById('fees').textContent=money(s.total_fees);
   document.getElementById('profitfactor').textContent=s.profit_factor;
   document.getElementById('averages').textContent=money(s.average_win)+' / '+money(s.average_loss);
-  document.getElementById('drawdown').textContent=s.max_drawdown+'%';
-
-  let learning=d.learning;
-  document.getElementById('learnsamples').textContent=learning.samples+'/'+learning.minimum_samples+' minimum';
-  document.getElementById('learnupdates').textContent=learning.updates;
-  document.getElementById('learnresult').textContent=learning.last_result||'Waiting';
-  document.getElementById('learnstatus').textContent=
-   learning.samples>=learning.minimum_samples?'ADAPTIVE':'COLLECTING';
+  document.getElementById('drawdown').textContent=s.max_drawdown+'%';   learning.samples>=learning.minimum_samples?'ADAPTIVE':'COLLECTING';
 
   document.getElementById('learnmessage').textContent=
    learning.samples>=learning.minimum_samples
@@ -3192,6 +3474,7 @@ async function update(){
    OI ${s.oi_change??'-'}% |
    BTC ${safe(s.btc_direction||'NEUTRAL')} |
    BTC SCORE ${s.btc_score_adjustment??0} |
+   NEWS BIAS ${s.news_bias??0} |
    LIVE MOMENTUM ${safe(s.live_momentum||'NEUTRAL')}
    (${s.live_momentum_score??0} points; ${s.live_move_atr??0} ATR) |
    <span class="pattern">CANDLE: ${safe(s.candle_pattern||'No pattern')} (${safe(s.candle_signal||'NEUTRAL')})</span> |
@@ -3329,6 +3612,7 @@ def api_data():
         "history": history[:100],
         "symbols": symbols,
         "btc_market": btc_market,
+        "news": news_snapshot(),
         "running": running,
         "last_scan": last_scan,
         "private_status": private_status,
