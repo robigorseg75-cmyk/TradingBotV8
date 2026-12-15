@@ -102,7 +102,7 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 NEWS_REFRESH_SECONDS = 240
 NEWS_MAX_AGE_HOURS = 36
 NEWS_MAX_ITEMS = 200
-NEWS_MAX_SCORE = 8
+NEWS_MAX_SCORE = 10
 NEWS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
