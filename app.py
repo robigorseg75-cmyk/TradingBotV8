@@ -20,7 +20,7 @@ from flask import Flask, jsonify, render_template_string
 from pybit.unified_trading import HTTP
 
 # ============================================================
-# COINSENTRA TRADING BRAIN V16.8
+# COINSENTRA TRADING BRAIN V16.9
 # BYBIT MAINNET | LIVE HEDGE MODE | RENDER | LOCAL JSON
 # CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
@@ -28,7 +28,7 @@ from pybit.unified_trading import HTTP
 # BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.8-LIVE-BTC-RSI6-NEWS-EARLY-ENTRY"
+VERSION = "16.9-LIVE-NEWS-SCORE-MOMENTUM-EXHAUSTION"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -71,6 +71,13 @@ LIVE_EMA9_BONUS = 3
 LIVE_EMA21_BONUS = 2
 LIVE_OPPOSITE_SCORE_REDUCTION = 0.35
 
+# Do not chase a move after it has already become extended.
+# Exhaustion requires at least TWO independent stretch conditions.
+MOMENTUM_EXHAUSTION_MIN_MOVE_ATR = 1.15
+MOMENTUM_EXHAUSTION_EMA9_DISTANCE_ATR = 0.90
+MOMENTUM_EXHAUSTION_LONG_RSI6 = 78.0
+MOMENTUM_EXHAUSTION_SHORT_RSI6 = 22.0
+
 # BTC direction score adjustment.
 BTC_DIRECTION_BONUS = 8
 BTC_OPPOSITE_REDUCTION = 4
@@ -93,9 +100,9 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 
 # News is a small score modifier only; it never creates a trade signal alone.
 NEWS_REFRESH_SECONDS = 240
-NEWS_MAX_AGE_HOURS = 36
-NEWS_MAX_ITEMS = 80
-NEWS_MAX_SCORE = 6
+NEWS_MAX_AGE_HOURS = 48
+NEWS_MAX_ITEMS = 200
+NEWS_MAX_SCORE = 8
 NEWS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
@@ -997,6 +1004,7 @@ def ema(values, period):
 def rsi(values, period=14):
     if len(values) < period + 1:
         return 50.0
+
     gains = []
     losses = []
 
@@ -1552,6 +1560,32 @@ def calculate_live_momentum(five):
     return momentum_score, move_atr
 
 
+def detect_momentum_exhaustion(five, side, live_move_atr):
+    """Return (exhausted, reason, condition_count) for the requested side."""
+    price = number(five.get("price"))
+    ema9_value = number(five.get("ema9"))
+    atr_value = max(number(five.get("atr")), price * 0.001, 1e-12)
+    rsi6_value = number(five.get("rsi6"), 50.0)
+
+    if side == "LONG":
+        conditions = {
+            "price already moved >= 1.15 ATR": live_move_atr >= MOMENTUM_EXHAUSTION_MIN_MOVE_ATR,
+            "price stretched >= 0.90 ATR above EMA9": (price - ema9_value) / atr_value >= MOMENTUM_EXHAUSTION_EMA9_DISTANCE_ATR,
+            "RSI6 is overbought (>= 78)": rsi6_value >= MOMENTUM_EXHAUSTION_LONG_RSI6,
+        }
+    else:
+        conditions = {
+            "price already moved >= 1.15 ATR": live_move_atr <= -MOMENTUM_EXHAUSTION_MIN_MOVE_ATR,
+            "price stretched >= 0.90 ATR below EMA9": (ema9_value - price) / atr_value >= MOMENTUM_EXHAUSTION_EMA9_DISTANCE_ATR,
+            "RSI6 is oversold (<= 22)": rsi6_value <= MOMENTUM_EXHAUSTION_SHORT_RSI6,
+        }
+
+    triggered = [label for label, active in conditions.items() if active]
+    exhausted = len(triggered) >= 2
+    reason = "Momentum exhausted: " + "; ".join(triggered) if exhausted else None
+    return exhausted, reason, len(triggered)
+
+
 # ============================================================
 # SIGNAL ENGINE - ALL INDICATORS USE 5M
 # ============================================================
@@ -1671,6 +1705,12 @@ def calculate_signal(
 
     # Live price momentum adjustment.
     live_momentum_score, live_move_atr = calculate_live_momentum(five)
+    long_exhausted, long_exhaustion_reason, long_exhaustion_count = detect_momentum_exhaustion(
+        five, "LONG", live_move_atr
+    )
+    short_exhausted, short_exhaustion_reason, short_exhaustion_count = detect_momentum_exhaustion(
+        five, "SHORT", live_move_atr
+    )
 
     if live_momentum_score > 0:
         long_score += live_momentum_score
@@ -1744,11 +1784,21 @@ def calculate_signal(
     entry_reason = "Waiting for early trend + momentum confirmation"
     three_direction = candle_patterns.get("three_candle_direction")
 
-    if (
+    if long_exhausted and not short_exhausted:
+        entry_reason = long_exhaustion_reason
+    elif short_exhausted and not long_exhausted:
+        entry_reason = short_exhaustion_reason
+
+    if long_exhausted or short_exhausted:
+        signal = "WAIT"
+        if long_exhausted and short_exhausted:
+            entry_reason = "Momentum exhaustion filter: no entry"
+    elif (
         three_direction == "LONG"
         and long_score >= THREE_CANDLE_ENTRY_SCORE
         and long_score > short_score
         and LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
+        and not long_exhausted
     ):
         signal = "LONG"
         entry_reason = "THREE RISING CANDLES + RSI6 + SCORE 60+"
@@ -1758,6 +1808,7 @@ def calculate_signal(
         and short_score >= THREE_CANDLE_ENTRY_SCORE
         and short_score > long_score
         and SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
+        and not short_exhausted
     ):
         signal = "SHORT"
         entry_reason = "THREE FALLING CANDLES + RSI6 + SCORE 60+"
@@ -1766,6 +1817,7 @@ def calculate_signal(
         long_score >= ENTRY_SCORE
         and long_score - short_score >= ENTRY_SCORE_GAP
         and long_confirmed
+        and not long_exhausted
     ):
         signal = "LONG"
         entry_reason = "EARLY LONG: EMA9>EMA21 + LIVE PRICE + RSI6 + SCORE"
@@ -1774,6 +1826,7 @@ def calculate_signal(
         short_score >= ENTRY_SCORE
         and short_score - long_score >= ENTRY_SCORE_GAP
         and short_confirmed
+        and not short_exhausted
     ):
         signal = "SHORT"
         entry_reason = "EARLY SHORT: EMA9<EMA21 + LIVE PRICE + RSI6 + SCORE"
@@ -1783,6 +1836,11 @@ def calculate_signal(
         "short_score": short_score,
         "live_momentum_score": live_momentum_score,
         "live_move_atr": round(live_move_atr, 3),
+        "momentum_exhausted_long": long_exhausted,
+        "momentum_exhausted_short": short_exhausted,
+        "momentum_exhaustion_reason": long_exhaustion_reason or short_exhaustion_reason,
+        "momentum_exhaustion_conditions_long": long_exhaustion_count,
+        "momentum_exhaustion_conditions_short": short_exhaustion_count,
         "btc_direction": btc_direction,
         "btc_score_adjustment": btc_score_adjustment,
         "news_bias": news_bias,
@@ -1865,7 +1923,8 @@ def ensure_hedge_and_leverage(symbol):
             "Position mode switch response for %s: %s",
             symbol, str(error)[:160]
         )
-            result = check_bybit_result(
+
+    result = check_bybit_result(
         private_api.get_positions(
             category=CATEGORY,
             symbol=symbol
@@ -2864,6 +2923,7 @@ def check_private_account():
 
 def scan_symbol(symbol, btc_context=None):
     btc_context = btc_context or {"direction": "NEUTRAL"}
+
     five_candles = get_candles(symbol, CANDLE_INTERVAL, 200)
     five = analyze_candles(five_candles)
 
