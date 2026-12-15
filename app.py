@@ -20,7 +20,7 @@ from flask import Flask, jsonify, render_template_string
 from pybit.unified_trading import HTTP
 
 # ============================================================
-# COINSENTRA TRADING BRAIN V16.9
+# COINSENTRA TRADING BRAIN V16.10
 # BYBIT MAINNET | LIVE HEDGE MODE | RENDER | LOCAL JSON
 # CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
@@ -28,7 +28,7 @@ from pybit.unified_trading import HTTP
 # BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.9-LIVE-NEWS-SCORE-MOMENTUM-EXHAUSTION"
+VERSION = "16.10-LIVE-NEWS-EARLY-ENTRY"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -38,17 +38,17 @@ SYMBOLS = [
 CATEGORY = "linear"
 LEVERAGE = 14
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 8.0
+MIN_TRADE_NOTIONAL = 6.0
 POSITION_MARGIN_USDT = 7.0
 DAILY_LOSS_LIMIT = 14.0
 START_BALANCE = 10000.0
-RISK_PER_TRADE = 3.0
-MAX_EQUITY_EXPOSURE = 3.0
+RISK_PER_TRADE = 5.5
+MAX_EQUITY_EXPOSURE = 2.5
 
 SCAN_SECONDS = 20
-ENTRY_SCORE = 50
-ENTRY_SCORE_GAP = 8
-THREE_CANDLE_ENTRY_SCORE = 60
+ENTRY_SCORE = 47
+ENTRY_SCORE_GAP = 6
+THREE_CANDLE_ENTRY_SCORE = 58
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
@@ -79,7 +79,7 @@ MOMENTUM_EXHAUSTION_LONG_RSI6 = 78.0
 MOMENTUM_EXHAUSTION_SHORT_RSI6 = 22.0
 
 # BTC direction score adjustment.
-BTC_DIRECTION_BONUS = 10
+BTC_DIRECTION_BONUS = 8
 BTC_OPPOSITE_REDUCTION = 4
 
 LEARNING_FEATURES = [
@@ -91,8 +91,8 @@ LEARNING_FEATURES = [
 
 LEARNING_MIN_SAMPLES = 10
 LEARNING_WINDOW = 30
-LEARNING_MIN_WEIGHT = 0.70
-LEARNING_MAX_WEIGHT = 1.30
+LEARNING_MIN_WEIGHT = 0.75
+LEARNING_MAX_WEIGHT = 1.25
 LEARNING_RATE = 0.15
 
 CANDLE_PATTERN_SCORE = 8
@@ -100,7 +100,7 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 
 # News is a small score modifier only; it never creates a trade signal alone.
 NEWS_REFRESH_SECONDS = 240
-NEWS_MAX_AGE_HOURS = 36
+NEWS_MAX_AGE_HOURS = 48
 NEWS_MAX_ITEMS = 200
 NEWS_MAX_SCORE = 10
 NEWS_FEEDS = [
@@ -913,14 +913,16 @@ def refresh_news(force=False):
             news_cache["last_error"] = "; ".join(errors[:4])
 
 
-def get_news_bias(symbol):
+def get_news_analysis(symbol):
+    """Return a capped per-coin news score and its matching headlines."""
     terms = NEWS_SYMBOL_TERMS.get(symbol, ())
     if not terms:
-        return 0
+        return {"score": 0, "headlines": []}
 
     now = datetime.now(timezone.utc)
     positive = 0.0
     negative = 0.0
+    matched = []
     with news_lock:
         items = list(news_cache["items"])
 
@@ -949,27 +951,56 @@ def get_news_bias(symbol):
             1 for word in NEWS_NEGATIVE
             if re.search(r"\b" + re.escape(word) + r"\b", text_value)
         )
-        if positive_hits:
-            positive += min(2, positive_hits) * recency_weight
-        if negative_hits:
-            negative += min(2, negative_hits) * recency_weight
+        positive_part = min(2, positive_hits) * recency_weight
+        negative_part = min(2, negative_hits) * recency_weight
+        positive += positive_part
+        negative += negative_part
 
-    return int(round(clamp(
+        if positive_hits and negative_hits:
+            sentiment = "MIXED"
+        elif positive_hits:
+            sentiment = "POSITIVE"
+        elif negative_hits:
+            sentiment = "NEGATIVE"
+        else:
+            sentiment = "NEUTRAL"
+
+        matched.append({
+            "source": item.get("source", "Unknown"),
+            "title": item.get("title", ""),
+            "published": item.get("published", ""),
+            "sentiment": sentiment,
+        })
+
+    score = int(round(clamp(
         (positive - negative) * 2.0,
         -NEWS_MAX_SCORE,
         NEWS_MAX_SCORE
     )))
+    return {"score": score, "headlines": matched[:8]}
+
+
+def get_news_bias(symbol):
+    return get_news_analysis(symbol)["score"]
 
 
 def news_snapshot():
     with news_lock:
-        return {
-            "items": copy.deepcopy(news_cache["items"][:30]),
+        items = copy.deepcopy(news_cache["items"][:30])
+        snapshot = {
+            "items": items,
             "last_refresh": news_cache["last_refresh"],
             "last_error": news_cache["last_error"],
             "source_count": news_cache["source_count"],
             "refresh_seconds": NEWS_REFRESH_SECONDS,
+            "max_score": NEWS_MAX_SCORE,
         }
+
+    snapshot["by_symbol"] = {
+        symbol: get_news_analysis(symbol)
+        for symbol in NEWS_SYMBOL_TERMS
+    }
+    return snapshot
 
 
 # ============================================================
@@ -1770,14 +1801,14 @@ def calculate_signal(
         LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
         and five["ema9"] > five["ema21"]
         and five["price"] > five["ema9"]
-        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
+        and (five["adx"] >= 10 or five["volume_ratio"] >= 0.75)
     )
 
     short_confirmed = (
         SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
         and five["ema9"] < five["ema21"]
         and five["price"] < five["ema9"]
-        and (five["adx"] >= 12 or five["volume_ratio"] >= 0.85)
+        and (five["adx"] >= 10 or five["volume_ratio"] >= 0.75)
     )
 
     signal = "WAIT"
@@ -1801,7 +1832,7 @@ def calculate_signal(
         and not long_exhausted
     ):
         signal = "LONG"
-        entry_reason = "THREE RISING CANDLES + RSI6 + SCORE 60+"
+        entry_reason = "THREE RISING CANDLES + RSI6 + SCORE 58+"
 
     elif (
         three_direction == "SHORT"
@@ -1811,7 +1842,7 @@ def calculate_signal(
         and not short_exhausted
     ):
         signal = "SHORT"
-        entry_reason = "THREE FALLING CANDLES + RSI6 + SCORE 60+"
+        entry_reason = "THREE FALLING CANDLES + RSI6 + SCORE 58+"
 
     elif (
         long_score >= ENTRY_SCORE
@@ -2220,7 +2251,15 @@ def get_entry_block_reason(symbol, side, price):
             balance * MAX_EQUITY_EXPOSURE,
             available_balance * LEVERAGE
         )
-        notional = min(target_notional, max_notional)
+        # Enforce the configured per-trade risk budget against the fixed
+        # stop distance and estimated entry/exit fees. This is a ceiling;
+        # current target sizing remains unchanged when it is below the cap.
+        risk_fraction = STOP_LOSS_PERCENT + (2 * FEE_RATE)
+        risk_limited_notional = (
+            RISK_PER_TRADE / risk_fraction
+            if risk_fraction > 0 else 0.0
+        )
+        notional = min(target_notional, max_notional, risk_limited_notional)
 
         if notional < MIN_TRADE_NOTIONAL:
             return "Insufficient balance for minimum $6 position"
@@ -2324,7 +2363,13 @@ def open_live_position(
             balance * MAX_EQUITY_EXPOSURE,
             available * LEVERAGE
         )
-        notional = min(target_notional, max_notional)
+        # Match the pre-check sizing with the same $3 risk ceiling.
+        risk_fraction = STOP_LOSS_PERCENT + (2 * FEE_RATE)
+        risk_limited_notional = (
+            RISK_PER_TRADE / risk_fraction
+            if risk_fraction > 0 else 0.0
+        )
+        notional = min(target_notional, max_notional, risk_limited_notional)
 
         quantity = notional / price
         quantity = decimal_floor(quantity, rules["qty_step"])
@@ -3278,7 +3323,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.8 NEWS | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.10 NEWS | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -3298,6 +3343,10 @@ th{color:#9bb0ce}
 <div class="card">
 <h2>CRYPTO NEWS INTELLIGENCE</h2>
 <div class="small" id="news-status">Waiting for RSS news refresh...</div>
+<div class="small">News score range: -10 to +10. Positive supports LONG scoring; negative supports SHORT scoring. News alone never opens a trade.</div>
+<h3>NEWS SCORE BY COIN</h3>
+<div id="news-coins" class="small">Waiting for coin news analysis...</div>
+<h3>Latest headlines</h3>
 <div id="news-items" class="small">News headlines will appear here.</div>
 </div>
 
@@ -3480,7 +3529,25 @@ async function update(){
   let news=d.news||{};
   document.getElementById('news-status').textContent=
    'Sources: '+(news.source_count||0)+' | Updated: '+(news.last_refresh||'Waiting')+
+   ' | Maximum influence: +/-'+(news.max_score??10)+' points'+
    (news.last_error?' | Some feeds unavailable':'');
+
+  let coinNewsHtml='';
+  let coinNews=news.by_symbol||{};
+  for(let symbol of ['BTCUSDT','ETHUSDT','XRPUSDT','SOLUSDT','SUIUSDT','ADAUSDT','NEARUSDT']){
+   let analysis=coinNews[symbol]||{score:0,headlines:[]};
+   let score=Number(analysis.score||0);
+   let scoreClass=score>0?'news-positive':score<0?'news-negative':'news-neutral';
+   let headlineHtml='';
+   for(let item of (analysis.headlines||[]).slice(0,5)){
+    let sentiment=String(item.sentiment||'NEUTRAL').toUpperCase();
+    let sentimentClass=sentiment==='POSITIVE'?'news-positive':sentiment==='NEGATIVE'?'news-negative':sentiment==='MIXED'?'news-mixed':'news-neutral';
+    headlineHtml+=`<p><span class="${sentimentClass}">${safe(sentiment)}</span> <b>${safe(item.source)}:</b> ${safe(item.title)} <span class="small">${safe(item.published||'')}</span></p>`;
+   }
+   coinNewsHtml+=`<div class="news-coin"><div><b>${safe(symbol.replace('USDT',''))}</b> NEWS SCORE: <span class="news-score ${scoreClass}">${score>0?'+':''}${score}</span> / +/-10</div>${headlineHtml||'<p>No matching recent headlines.</p>'}</div>`;
+  }
+  document.getElementById('news-coins').innerHTML=coinNewsHtml;
+
   let newsRows='';
   for(let item of (news.items||[]).slice(0,15)){
    newsRows+=`<p><b>${safe(item.source)}:</b> ${safe(item.title)}
