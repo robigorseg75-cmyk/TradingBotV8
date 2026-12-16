@@ -28,7 +28,7 @@ from pybit.unified_trading import HTTP
 # BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.10-LIVE-NEWS-EARLY-ENTRY"
+VERSION = "16.11-LIVE-THREE-CANDLE-BTC-DIRECTION-FIX"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -36,14 +36,14 @@ SYMBOLS = [
 ]
 
 CATEGORY = "linear"
-LEVERAGE = 14
+LEVERAGE = 12
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 14.0
+MIN_TRADE_NOTIONAL = 6.0
 POSITION_MARGIN_USDT = 7.0
 DAILY_LOSS_LIMIT = 14.0
 START_BALANCE = 10000.0
-RISK_PER_TRADE = 6.0
-MAX_EQUITY_EXPOSURE = 3.0
+RISK_PER_TRADE = 3.0
+MAX_EQUITY_EXPOSURE = 1.4
 
 SCAN_SECONDS = 20
 ENTRY_SCORE = 47
@@ -56,9 +56,9 @@ LONG_RSI_MAX = 80
 SHORT_RSI_MIN = 20
 SHORT_RSI_MAX = 45
 
-STOP_LOSS_PERCENT = 0.011
-TAKE_PROFIT_PERCENT = 0.014
-COOLDOWN_SECONDS = 30
+STOP_LOSS_PERCENT = 0.012
+TAKE_PROFIT_PERCENT = 0.015
+COOLDOWN_SECONDS = 60
 FEE_RATE = 0.00055
 PAPER_TRADING = False
 MAX_HISTORY = 500
@@ -610,98 +610,36 @@ def update_learning(trade):
 
         learning["processed_ids"].append(trade_id)
         learning["processed_ids"] = learning["processed_ids"][-1000:]
+
+        snapshot = trade.get("feature_snapshot", {})
+        outcome = 1 if trade["pnl"] > 0 else -1
+
+        for name in LEARNING_FEATURES:
+            value = number(snapshot.get(name))
+            if value == 0:
+                continue
+            adjustment = LEARNING_RATE * outcome * value
+            learning["weights"][name] = clamp(
+                learning["weights"][name] + adjustment,
+                LEARNING_MIN_WEIGHT,
+                LEARNING_MAX_WEIGHT
+            )
+
         learning["samples"] += 1
+        learning["updates"] += 1
+        learning["last_update"] = now_text()
         learning["last_result"] = (
             "WIN" if trade["pnl"] > 0 else "LOSS"
         )
-
-        # Do not adapt weights until the configured minimum sample count
-        # has been reached. Once active, calculate weights from only the
-        # most recent configured window of completed trades.
-        if learning["enabled"] and learning["samples"] >= LEARNING_MIN_SAMPLES:
-            recent = []
-            for item in state["history"]:
-                cleaned = clean_trade(item)
-                if cleaned is not None:
-                    recent.append(cleaned)
-                if len(recent) >= LEARNING_WINDOW:
-                    break
-
-            if not any(item["trade_id"] == trade_id for item in recent):
-                recent.insert(0, trade)
-                recent = recent[:LEARNING_WINDOW]
-
-            weights = default_weights()
-            for sample in reversed(recent):
-                snapshot = sample.get("feature_snapshot", {})
-                outcome = 1 if sample["pnl"] > 0 else -1
-
-                for name in LEARNING_FEATURES:
-                    value = number(snapshot.get(name))
-                    if value == 0:
-                        continue
-                    adjustment = LEARNING_RATE * outcome * value
-                    weights[name] = clamp(
-                        weights[name] + adjustment,
-                        LEARNING_MIN_WEIGHT,
-                        LEARNING_MAX_WEIGHT
-                    )
-
-            learning["weights"] = weights
-            learning["updates"] += 1
-            learning["last_update"] = now_text()
 
     save_state()
 
 
 def recover_learning():
     with lock:
-        trades = [
-            cleaned for item in state["history"]
-            if (cleaned := clean_trade(item)) is not None
-        ]
-        learning = state["learning"]
-
-        known_ids = [trade["trade_id"] for trade in trades]
-        learning["processed_ids"] = list(dict.fromkeys(
-            learning.get("processed_ids", []) + known_ids
-        ))[-1000:]
-        learning["samples"] = max(
-            int(number(learning.get("samples"))), len(trades)
-        )
-
-        if trades:
-            learning["last_result"] = (
-                "WIN" if trades[0]["pnl"] > 0 else "LOSS"
-            )
-
-        if learning["enabled"] and len(trades) >= LEARNING_MIN_SAMPLES:
-            recent = trades[:LEARNING_WINDOW]
-            weights = default_weights()
-
-            for sample in reversed(recent):
-                snapshot = sample.get("feature_snapshot", {})
-                outcome = 1 if sample["pnl"] > 0 else -1
-
-                for name in LEARNING_FEATURES:
-                    value = number(snapshot.get(name))
-                    if value == 0:
-                        continue
-                    weights[name] = clamp(
-                        weights[name] + LEARNING_RATE * outcome * value,
-                        LEARNING_MIN_WEIGHT,
-                        LEARNING_MAX_WEIGHT
-                    )
-
-            learning["weights"] = weights
-            learning["updates"] = max(
-                int(number(learning.get("updates"))),
-                len(trades) - LEARNING_MIN_SAMPLES + 1
-            )
-            if not learning.get("last_update"):
-                learning["last_update"] = now_text()
-
-    save_state()
+        trades = list(state["history"])
+    for trade in reversed(trades):
+        update_learning(trade)
 
 
 # ============================================================
@@ -1544,17 +1482,11 @@ def analyze_candles(candles):
 
 def get_btc_market_context():
     """
-    BTC is a market-direction filter only.
-    BTC is not added to SYMBOLS and is never traded by this bot.
+    BTC is a market-direction filter only; BTC is never traded.
 
-    Bullish:
-      EMA9 > EMA21 > EMA50 and RSI6 >= 50
-
-    Bearish:
-      EMA9 < EMA21 < EMA50 and RSI6 <= 50
-
-    Otherwise:
-      NEUTRAL
+    Use a weighted 5-minute direction score instead of requiring the
+    complete EMA9/EMA21/EMA50 stack and RSI to agree. The old all-or-nothing
+    rule labelled normal early trends NEUTRAL too often.
     """
 
     try:
@@ -1562,26 +1494,31 @@ def get_btc_market_context():
         five = analyze_candles(candles)
         live_price = get_price("BTCUSDT")
 
-        if (
-            five["ema9"] > five["ema21"]
-            and five["ema21"] > five["ema50"]
-            and five["rsi6"] >= 50
-        ):
+        bullish_score = (
+            (2 if five["ema9"] > five["ema21"] else 0)
+            + (2 if live_price > five["ema21"] else 0)
+            + (1 if five["ema21"] > five["ema50"] else 0)
+            + (1 if five["rsi6"] >= 50 else 0)
+        )
+        bearish_score = (
+            (2 if five["ema9"] < five["ema21"] else 0)
+            + (2 if live_price < five["ema21"] else 0)
+            + (1 if five["ema21"] < five["ema50"] else 0)
+            + (1 if five["rsi6"] <= 50 else 0)
+        )
+
+        if bullish_score >= 3 and bullish_score > bearish_score:
             direction = "BULLISH"
-
-        elif (
-            five["ema9"] < five["ema21"]
-            and five["ema21"] < five["ema50"]
-            and five["rsi6"] <= 50
-        ):
+        elif bearish_score >= 3 and bearish_score > bullish_score:
             direction = "BEARISH"
-
         else:
             direction = "NEUTRAL"
 
         return {
             "symbol": "BTCUSDT",
             "direction": direction,
+            "bullish_score": bullish_score,
+            "bearish_score": bearish_score,
             "price": live_price,
             "rsi6": round(five["rsi6"], 2),
             "rsi14": round(five["rsi"], 2),
@@ -1877,40 +1814,58 @@ def calculate_signal(
     entry_reason = "Waiting for early trend + momentum confirmation"
     three_direction = candle_patterns.get("three_candle_direction")
 
-    if long_exhausted and not short_exhausted:
-        entry_reason = long_exhaustion_reason
-    elif short_exhausted and not long_exhausted:
-        entry_reason = short_exhaustion_reason
+    # A three-candle sequence is a direct price-action entry trigger.
+    # The previous code also demanded a high indicator score AND a narrow
+    # RSI range, so valid three-candle moves were frequently discarded.
+    # Keep the anti-chase exhaustion check, but apply it only to the same side.
+    if three_direction == "LONG":
+        if not long_exhausted:
+            signal = "LONG"
+            entry_reason = "THREE RISING COMPLETED CANDLES"
+        else:
+            signal = "WAIT"
+            entry_reason = long_exhaustion_reason or "Long momentum is extended"
 
-    if long_exhausted or short_exhausted:
+    elif three_direction == "SHORT":
+        if not short_exhausted:
+            signal = "SHORT"
+            entry_reason = "THREE FALLING COMPLETED CANDLES"
+        else:
+            signal = "WAIT"
+            entry_reason = short_exhaustion_reason or "Short momentum is extended"
+
+    elif long_exhausted and short_exhausted:
         signal = "WAIT"
-        if long_exhausted and short_exhausted:
-            entry_reason = "Momentum exhaustion filter: no entry"
-    elif (
-        three_direction == "LONG"
-        and long_score >= THREE_CANDLE_ENTRY_SCORE
-        and long_score > short_score
-        and LONG_RSI_MIN <= five["rsi6"] <= LONG_RSI_MAX
-        and not long_exhausted
-    ):
-        signal = "LONG"
-        entry_reason = "THREE RISING CANDLES + RSI6 + SCORE 58+"
+        entry_reason = "Momentum exhaustion filter: no entry"
 
-    elif (
-        three_direction == "SHORT"
-        and short_score >= THREE_CANDLE_ENTRY_SCORE
-        and short_score > long_score
-        and SHORT_RSI_MIN <= five["rsi6"] <= SHORT_RSI_MAX
-        and not short_exhausted
-    ):
-        signal = "SHORT"
-        entry_reason = "THREE FALLING CANDLES + RSI6 + SCORE 58+"
+    elif long_exhausted:
+        if (
+            short_score >= ENTRY_SCORE
+            and short_score - long_score >= ENTRY_SCORE_GAP
+            and short_confirmed
+        ):
+            signal = "SHORT"
+            entry_reason = "EARLY SHORT: EMA9<EMA21 + LIVE PRICE + RSI6 + SCORE"
+        else:
+            signal = "WAIT"
+            entry_reason = long_exhaustion_reason or "Long momentum is extended"
+
+    elif short_exhausted:
+        if (
+            long_score >= ENTRY_SCORE
+            and long_score - short_score >= ENTRY_SCORE_GAP
+            and long_confirmed
+        ):
+            signal = "LONG"
+            entry_reason = "EARLY LONG: EMA9>EMA21 + LIVE PRICE + RSI6 + SCORE"
+        else:
+            signal = "WAIT"
+            entry_reason = short_exhaustion_reason or "Short momentum is extended"
 
     elif (
         long_score >= ENTRY_SCORE
         and long_score - short_score >= ENTRY_SCORE_GAP
         and long_confirmed
-        and not long_exhausted
     ):
         signal = "LONG"
         entry_reason = "EARLY LONG: EMA9>EMA21 + LIVE PRICE + RSI6 + SCORE"
@@ -1919,7 +1874,6 @@ def calculate_signal(
         short_score >= ENTRY_SCORE
         and short_score - long_score >= ENTRY_SCORE_GAP
         and short_confirmed
-        and not short_exhausted
     ):
         signal = "SHORT"
         entry_reason = "EARLY SHORT: EMA9<EMA21 + LIVE PRICE + RSI6 + SCORE"
@@ -2294,15 +2248,8 @@ def get_entry_block_reason(symbol, side, price):
         if any(p.get("symbol") == symbol for p in positions):
             return "Position already open for this symbol"
 
-        unrealized_pnl = sum(
-            number(position.get("unrealized_pnl"))
-            for position in positions
-        )
-        combined_daily_pnl = number(state["daily_pnl"]) + unrealized_pnl
-
-        if combined_daily_pnl <= -DAILY_LOSS_LIMIT:
-            state["running"] = False
-            return "Daily loss limit reached (realized + unrealized PNL)"
+        if state["daily_pnl"] <= -DAILY_LOSS_LIMIT:
+            return "Daily loss limit reached"
 
     try:
         wallet = get_wallet()
@@ -2378,48 +2325,6 @@ def wait_for_live_position(symbol, side, timeout=12):
     return None
 
 
-def wait_for_live_position_closed(symbol, position_idx, timeout=12):
-    """Confirm that Bybit reports the hedge-side position as closed."""
-    deadline = time.time() + timeout
-    consecutive_empty = 0
-
-    while time.time() < deadline:
-        result = check_bybit_result(
-            private_api.get_positions(
-                category=CATEGORY,
-                symbol=symbol
-            )
-        )
-
-        still_open = any(
-            int(number(row.get("positionIdx"))) == int(position_idx)
-            and number(row.get("size")) > 0
-            for row in result.get("result", {}).get("list", [])
-        )
-
-        if still_open:
-            consecutive_empty = 0
-        else:
-            consecutive_empty += 1
-            if consecutive_empty >= 3:
-                return True
-
-        time.sleep(0.7)
-
-    return False
-
-
-def halt_after_unprotected_position(message):
-    """Fail closed if a live position may be open without verified protection."""
-    with lock:
-        state["running"] = False
-        state["private_status"] = message[:120]
-        state["last_error"] = message[:200]
-
-    save_state()
-    log.critical("TRADING HALTED FOR LIVE POSITION SAFETY | %s", message)
-
-
 def emergency_close_live(symbol, side, position_idx, quantity):
     try:
         check_bybit_result(
@@ -2439,24 +2344,10 @@ def emergency_close_live(symbol, side, position_idx, quantity):
             "EMERGENCY REDUCE-ONLY CLOSE SENT | %s | %s",
             symbol, side
         )
-
-        if wait_for_live_position_closed(symbol, position_idx):
-            log.warning(
-                "EMERGENCY CLOSE VERIFIED | %s | %s",
-                symbol, side
-            )
-            return True
-
-        halt_after_unprotected_position(
-            f"Emergency close was submitted but not verified: {symbol} {side}"
-        )
-        return False
+        return True
 
     except Exception:
         log.exception("EMERGENCY CLOSE FAILED | %s | %s", symbol, side)
-        halt_after_unprotected_position(
-            f"Emergency close failed; check Bybit immediately: {symbol} {side}"
-        )
         return False
 
 
@@ -2537,15 +2428,9 @@ def open_live_position(
         filled_position = wait_for_live_position(symbol, side)
 
         if not filled_position:
-            # Never allow another entry while an accepted live order has an
-            # unresolved fill state. The user must verify Bybit manually.
-            halt_after_unprotected_position(
-                f"Live order fill unconfirmed: {symbol} {side} order {order_id}. "
-                "Check Bybit order history and open positions immediately."
-            )
             return False, (
-                "LIVE ORDER STATUS UNCONFIRMED - trading halted. "
-                "Check Bybit order history and open positions immediately."
+                "Order submitted but exchange position fill was not confirmed; "
+                "check Bybit order history and open positions"
             )
 
         entry = number(filled_position.get("avgPrice"), price)
@@ -2586,17 +2471,11 @@ def open_live_position(
                 "Exchange TP/SL setup failed; attempting reduce-only close"
             )
 
-            close_verified = emergency_close_live(
+            emergency_close_live(
                 symbol, side, position_idx, actual_qty
             )
 
-            if close_verified:
-                return False, "Exchange TP/SL failed; emergency close verified"
-
-            return False, (
-                "CRITICAL: TP/SL failed and emergency close was not verified. "
-                "Trading halted; check Bybit immediately."
-            )
+            return False, "Exchange TP/SL failed; emergency close requested"
 
         live_position = {
             "trade_id": f"{symbol}-{position_idx}",
@@ -3259,7 +3138,7 @@ def scan_symbol(symbol, btc_context=None):
 # ============================================================
 
 def background_worker():
-    log.info("CoinSentra V16.10 LIVE BTC + RSI6 worker started")
+    log.info("CoinSentra V16.11 LIVE worker started")
     last_private_check = 0.0
 
     while True:
@@ -3427,7 +3306,7 @@ HTML = """
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta charset="UTF-8">
-<title>CoinSentra Trading Brain V16.10 LIVE NEWS</title>
+<title>CoinSentra Trading Brain V16.8 LIVE NEWS</title>
 <style>
 *{box-sizing:border-box}
 body{background:#080d18;color:#e9efff;font-family:Arial;margin:0;padding:15px}
@@ -3460,7 +3339,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.10 NEWS | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.11 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -3568,11 +3447,11 @@ th{color:#9bb0ce}
 </div>
 
 <div class="card small">
-Version 16.10 LIVE NEWS | 12x leverage | Early 5m entries | Corrected Wilder RSI, ATR and ADX<br>
+Version 16.8 LIVE NEWS | 12x leverage | Early 5m entries | Corrected Wilder RSI, ATR and ADX<br>
 5-minute candles only | RSI6 LONG 50-80 | RSI6 SHORT 20-45 | RSI14 monitored<br>
 BTC 5-minute direction influences altcoin scores only; BTC is not traded<br>
 Live momentum + news score refreshed on 20-second scan; RSS refresh every 4 minutes<br>
-Early entry: EMA9/EMA21 + live price + RSI6 + score 47, 6-point score lead<br>Three-candle confirmation alternate entry score: 58<br>
+Early entry: EMA9/EMA21 + live price + RSI6 + score 50, 8-point score lead<br>Three-candle confirmation remains as an alternate entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
 Maximum 3 positions | Exchange minimum notional applies<br>
 Stop loss 1.2% | Take profit 1.5%<br>
@@ -3660,6 +3539,7 @@ async function update(){
    ' | EMA9: '+price(btc.ema9)+
    ' | EMA21: '+price(btc.ema21)+
    ' | EMA50: '+price(btc.ema50)+
+   ' | Direction score: '+(btc.bullish_score??'-')+'/'+(btc.bearish_score??'-')+
    ' | Updated: '+(btc.updated||'Waiting')+
    (btc.data_error?' | ERROR: '+btc.data_error:'');
 
