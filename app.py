@@ -38,17 +38,17 @@ SYMBOLS = [
 CATEGORY = "linear"
 LEVERAGE = 14
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 24.0
-POSITION_MARGIN_USDT = 15.0
+MIN_TRADE_NOTIONAL = 20.0
+POSITION_MARGIN_USDT = 16.0
 DAILY_LOSS_LIMIT = 10.0
 START_BALANCE = 10000.0
-RISK_PER_TRADE = 6.0
-MAX_EQUITY_EXPOSURE = 20.0
+RISK_PER_TRADE = 4.0
+MAX_EQUITY_EXPOSURE = 4.0
 
 SCAN_SECONDS = 20
 ENTRY_SCORE = 47
 ENTRY_SCORE_GAP = 6
-THREE_CANDLE_ENTRY_SCORE = 50
+THREE_CANDLE_ENTRY_SCORE = 58
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
@@ -58,7 +58,7 @@ SHORT_RSI_MAX = 45
 
 STOP_LOSS_PERCENT = 0.004
 TAKE_PROFIT_PERCENT = 0.011
-COOLDOWN_SECONDS = 40
+COOLDOWN_SECONDS = 30
 FEE_RATE = 0.00055
 PAPER_TRADING = False
 MAX_HISTORY = 500
@@ -107,7 +107,7 @@ CANDLE_STRONG_PATTERN_SCORE = 10
 NEWS_REFRESH_SECONDS = 240
 NEWS_MAX_AGE_HOURS = 48
 NEWS_MAX_ITEMS = 200
-NEWS_MAX_SCORE = 15
+NEWS_MAX_SCORE = 10
 NEWS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
@@ -1551,6 +1551,17 @@ def get_btc_market_context():
         }
 
 
+def btc_entry_block_reason(btc_direction, side):
+    """Strict BTC market-direction gate for every new altcoin entry."""
+    if btc_direction == "BULLISH" and side == "SHORT":
+        return "BLOCKED: BTC is BULLISH; SHORT entries are disabled"
+    if btc_direction == "BEARISH" and side == "LONG":
+        return "BLOCKED: BTC is BEARISH; LONG entries are disabled"
+    if btc_direction != "BULLISH" and btc_direction != "BEARISH":
+        return "BLOCKED: BTC direction is NEUTRAL or unavailable; waiting"
+    return None
+
+
 # ============================================================
 # LIVE MOMENTUM SCORE
 # ============================================================
@@ -2365,6 +2376,13 @@ def open_live_position(
     if private_api is None:
         return False, "Bybit private API is not configured"
 
+    # Final fail-safe immediately before any live order is submitted.
+    with lock:
+        btc_direction = state.get("btc_market", {}).get("direction", "NEUTRAL")
+    btc_block_reason = btc_entry_block_reason(btc_direction, side)
+    if btc_block_reason:
+        return False, btc_block_reason
+
     block_reason = get_entry_block_reason(symbol, side, price)
 
     if block_reason:
@@ -3072,6 +3090,17 @@ def scan_symbol(symbol, btc_context=None):
         btc_context,
         news_bias
     )
+
+    # Strict BTC master filter: only trade in BTC's direction.
+    # NEUTRAL or missing BTC data blocks all new entries.
+    if signal["signal"] in ("LONG", "SHORT"):
+        btc_block_reason = btc_entry_block_reason(
+            btc_context.get("direction", "NEUTRAL"),
+            signal["signal"]
+        )
+        if btc_block_reason:
+            signal["signal"] = "WAIT"
+            signal["entry_reason"] = btc_block_reason
 
     trend = (
         "BULLISH"
