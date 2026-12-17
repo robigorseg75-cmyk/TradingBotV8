@@ -28,7 +28,7 @@ from pybit.unified_trading import HTTP
 # BTC 5M MARKET DIRECTION FILTER
 # ============================================================
 
-VERSION = "16.11-LIVE-THREE-CANDLE-BTC-DIRECTION-FIX"
+VERSION = "16.12-LIVE-PER-COIN-REVERSAL-PROTECTION"
 
 SYMBOLS = [
     "ETHUSDT", "XRPUSDT", "SOLUSDT",
@@ -78,9 +78,14 @@ MOMENTUM_EXHAUSTION_EMA9_DISTANCE_ATR = 0.90
 MOMENTUM_EXHAUSTION_LONG_RSI6 = 78.0
 MOMENTUM_EXHAUSTION_SHORT_RSI6 = 22.0
 
-# BTC direction score adjustment.
+# BTC direction score adjustment (entry scoring only).
 BTC_DIRECTION_BONUS = 8
 BTC_OPPOSITE_REDUCTION = 4
+
+# Per-coin reversal protection uses completed 5-minute candles only.
+# A reversal is confirmed only when three consecutive candles point the
+# same way and EMA9/EMA21 plus RSI6 agree.
+COIN_REVERSAL_CONFIRM_CANDLES = 3
 
 LEARNING_FEATURES = [
     "trend_fast", "trend_slow", "rsi", "macd",
@@ -2978,8 +2983,60 @@ def check_private_account():
     save_state()
 
 
+def get_coin_5m_direction(candles, five):
+    """Return BULLISH/BEARISH only after completed-candle confirmation."""
+    candle_direction = three_candle_direction(candles)
+    if candle_direction == "LONG":
+        if five["ema9"] > five["ema21"] and five["rsi6"] >= 50:
+            return "BULLISH"
+    elif candle_direction == "SHORT":
+        if five["ema9"] < five["ema21"] and five["rsi6"] <= 50:
+            return "BEARISH"
+    return "NEUTRAL"
+
+
+def apply_coin_reversal_protection(symbol, direction):
+    """Close only this coin's open position that opposes its confirmed 5m trend."""
+    if direction not in ("BULLISH", "BEARISH"):
+        return []
+
+    expected_side = "LONG" if direction == "BULLISH" else "SHORT"
+    with lock:
+        opposing = [
+            dict(position) for position in state["positions"]
+            if position.get("symbol") == symbol
+            and position.get("side") in ("LONG", "SHORT")
+            and position.get("side") != expected_side
+        ]
+
+    actions = []
+    for position in opposing:
+        reason = "PER-COIN 5M REVERSAL TO " + direction
+        if close_live_position(position, reason=reason):
+            actions.append({
+                "side": position.get("side"),
+                "status": "CLOSE SENT",
+                "reason": reason
+            })
+            log.warning(
+                "PER-COIN REVERSAL CLOSE SENT | %s | old=%s | new=%s",
+                symbol, position.get("side"), direction
+            )
+        else:
+            actions.append({
+                "side": position.get("side"),
+                "status": "CLOSE FAILED",
+                "reason": reason
+            })
+            log.error(
+                "PER-COIN REVERSAL CLOSE FAILED | %s | old=%s | new=%s",
+                symbol, position.get("side"), direction
+            )
+    return actions
+
+
 # ============================================================
-# SCANNER - 5M ONLY + RSI6 + BTC DIRECTION
+# SCANNER - 5M ONLY + RSI6 + PER-COIN REVERSAL PROTECTION
 # ============================================================
 
 def scan_symbol(symbol, btc_context=None):
@@ -2997,6 +3054,10 @@ def scan_symbol(symbol, btc_context=None):
     five["price"] = live_price
 
     candle_patterns = detect_candlestick_patterns(five_candles)
+    coin_direction = get_coin_5m_direction(five_candles, five)
+    reversal_actions = apply_coin_reversal_protection(
+        symbol, coin_direction
+    )
     imbalance = get_orderbook(symbol)
     funding = get_funding(symbol)
     oi_change = get_open_interest(symbol)
@@ -3054,6 +3115,8 @@ def scan_symbol(symbol, btc_context=None):
         "funding": funding,
         "oi_change": round(oi_change, 3),
         "trend_5m": trend,
+        "coin_direction_5m": coin_direction,
+        "reversal_actions": reversal_actions,
 
         # Kept for dashboard compatibility; all calculations are 5m.
         "trend_15m": trend,
@@ -3072,6 +3135,17 @@ def scan_symbol(symbol, btc_context=None):
         "updated": now_text(),
         "data_error": None
     }
+
+    if coin_direction in ("BULLISH", "BEARISH"):
+        allowed_side = "LONG" if coin_direction == "BULLISH" else "SHORT"
+        if signal["signal"] in ("LONG", "SHORT") and signal["signal"] != allowed_side:
+            signal["signal"] = "WAIT"
+            signal["entry_reason"] = (
+                "BLOCKED: coin 5m direction confirmed " + coin_direction
+            )
+            data["signal"] = "WAIT"
+            data["entry_reason"] = signal["entry_reason"]
+            data["entry_block_reason"] = signal["entry_reason"]
 
     if signal["signal"] in ("LONG", "SHORT"):
         block_reason = get_entry_block_reason(
@@ -3138,7 +3212,7 @@ def scan_symbol(symbol, btc_context=None):
 # ============================================================
 
 def background_worker():
-    log.info("CoinSentra V16.11 LIVE worker started")
+    log.info("CoinSentra V16.12 LIVE per-coin reversal worker started")
     last_private_check = 0.0
 
     while True:
@@ -3209,7 +3283,7 @@ def start_worker_once():
 
         thread = threading.Thread(
             target=background_worker,
-            name="CoinSentraV16Worker",
+            name="CoinSentraV16_12Worker",
             daemon=True
         )
 
@@ -3447,9 +3521,9 @@ th{color:#9bb0ce}
 </div>
 
 <div class="card small">
-Version 16.8 LIVE NEWS | 12x leverage | Early 5m entries | Corrected Wilder RSI, ATR and ADX<br>
-5-minute candles only | RSI6 LONG 50-80 | RSI6 SHORT 20-45 | RSI14 monitored<br>
-BTC 5-minute direction influences altcoin scores only; BTC is not traded<br>
+Version 16.12 LIVE NEWS | 12x leverage | Per-coin 5m reversal protection | Corrected Wilder RSI, ATR and ADX<br>
+5-minute candles only | Per-coin reversal: 3 completed candles + EMA9/21 + RSI6<br>
+BTC direction is a score modifier only; each coin controls its own 5m reversal protection<br>
 Live momentum + news score refreshed on 20-second scan; RSS refresh every 4 minutes<br>
 Early entry: EMA9/EMA21 + live price + RSI6 + score 50, 8-point score lead<br>Three-candle confirmation remains as an alternate entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
@@ -3625,8 +3699,8 @@ async function update(){
    Orderbook ${s.orderbook_imbalance??'-'} |
    Funding ${s.funding??'-'} |
    OI ${s.oi_change??'-'}% |
-   BTC ${safe(s.btc_direction||'NEUTRAL')} |
-   BTC SCORE ${s.btc_score_adjustment??0} |
+   BTC SCORE MODIFIER ${s.btc_score_adjustment??0} |
+   COIN 5M DIRECTION ${safe(s.coin_direction_5m||'NEUTRAL')} |
    NEWS BIAS ${s.news_bias??0} |
    LIVE MOMENTUM ${safe(s.live_momentum||'NEUTRAL')}
    (${s.live_momentum_score??0} points; ${s.live_move_atr??0} ATR) |
