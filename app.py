@@ -36,14 +36,14 @@ SYMBOLS = [
 ]
 
 CATEGORY = "linear"
-LEVERAGE = 14
+LEVERAGE = 12
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 20.0
-POSITION_MARGIN_USDT = 16.0
-DAILY_LOSS_LIMIT = 10.0
+MIN_TRADE_NOTIONAL = 6.0
+POSITION_MARGIN_USDT = 7.0
+DAILY_LOSS_LIMIT = 14.0
 START_BALANCE = 10000.0
-RISK_PER_TRADE = 4.0
-MAX_EQUITY_EXPOSURE = 4.0
+RISK_PER_TRADE = 3.0
+MAX_EQUITY_EXPOSURE = 1.4
 
 SCAN_SECONDS = 20
 ENTRY_SCORE = 47
@@ -52,13 +52,13 @@ THREE_CANDLE_ENTRY_SCORE = 58
 CANDLE_INTERVAL = "5"
 
 LONG_RSI_MIN = 50
-LONG_RSI_MAX = 85
-SHORT_RSI_MIN = 15
+LONG_RSI_MAX = 80
+SHORT_RSI_MIN = 20
 SHORT_RSI_MAX = 45
 
-STOP_LOSS_PERCENT = 0.004
-TAKE_PROFIT_PERCENT = 0.011
-COOLDOWN_SECONDS = 30
+STOP_LOSS_PERCENT = 0.012
+TAKE_PROFIT_PERCENT = 0.015
+COOLDOWN_SECONDS = 60
 FEE_RATE = 0.00055
 PAPER_TRADING = False
 MAX_HISTORY = 500
@@ -79,7 +79,7 @@ MOMENTUM_EXHAUSTION_LONG_RSI6 = 78.0
 MOMENTUM_EXHAUSTION_SHORT_RSI6 = 22.0
 
 # BTC direction score adjustment (entry scoring only).
-BTC_DIRECTION_BONUS = 10
+BTC_DIRECTION_BONUS = 8
 BTC_OPPOSITE_REDUCTION = 4
 
 # Per-coin reversal protection uses completed 5-minute candles only.
@@ -96,8 +96,8 @@ LEARNING_FEATURES = [
 
 LEARNING_MIN_SAMPLES = 10
 LEARNING_WINDOW = 30
-LEARNING_MIN_WEIGHT = 0.70
-LEARNING_MAX_WEIGHT = 1.30
+LEARNING_MIN_WEIGHT = 0.75
+LEARNING_MAX_WEIGHT = 1.25
 LEARNING_RATE = 0.15
 
 CANDLE_PATTERN_SCORE = 8
@@ -1512,10 +1512,17 @@ def get_btc_market_context():
             + (1 if five["rsi6"] <= 50 else 0)
         )
 
+        # Two-stage BTC detection:
+        # EARLY direction reacts to EMA9/EMA21 + RSI6 momentum.
+        # Confirmed direction still uses the existing weighted score.
         if bullish_score >= 3 and bullish_score > bearish_score:
             direction = "BULLISH"
         elif bearish_score >= 3 and bearish_score > bullish_score:
             direction = "BEARISH"
+        elif five["ema9"] > five["ema21"] and five["rsi6"] > 50:
+            direction = "EARLY BULLISH"
+        elif five["ema9"] < five["ema21"] and five["rsi6"] < 50:
+            direction = "EARLY BEARISH"
         else:
             direction = "NEUTRAL"
 
@@ -1552,12 +1559,15 @@ def get_btc_market_context():
 
 
 def btc_entry_block_reason(btc_direction, side):
-    """Strict BTC market-direction gate for every new altcoin entry."""
-    if btc_direction == "BULLISH" and side == "SHORT":
-        return "BLOCKED: BTC is BULLISH; SHORT entries are disabled"
-    if btc_direction == "BEARISH" and side == "LONG":
-        return "BLOCKED: BTC is BEARISH; LONG entries are disabled"
-    if btc_direction != "BULLISH" and btc_direction != "BEARISH":
+    """BTC direction gate; early and confirmed trends share the same side."""
+    bullish = btc_direction in ("BULLISH", "EARLY BULLISH")
+    bearish = btc_direction in ("BEARISH", "EARLY BEARISH")
+
+    if bullish and side == "SHORT":
+        return f"BLOCKED: BTC is {btc_direction}; SHORT entries are disabled"
+    if bearish and side == "LONG":
+        return f"BLOCKED: BTC is {btc_direction}; LONG entries are disabled"
+    if not bullish and not bearish:
         return "BLOCKED: BTC direction is NEUTRAL or unavailable; waiting"
     return None
 
@@ -1791,14 +1801,14 @@ def calculate_signal(
     # Neutral BTC leaves normal altcoin scores unchanged.
     btc_score_adjustment = 0
 
-    if btc_direction == "BULLISH":
+    if btc_direction in ("BULLISH", "EARLY BULLISH"):
         long_score += BTC_DIRECTION_BONUS
         short_score = max(
             0, short_score - BTC_OPPOSITE_REDUCTION
         )
         btc_score_adjustment = BTC_DIRECTION_BONUS
 
-    elif btc_direction == "BEARISH":
+    elif btc_direction in ("BEARISH", "EARLY BEARISH"):
         short_score += BTC_DIRECTION_BONUS
         long_score = max(
             0, long_score - BTC_OPPOSITE_REDUCTION
