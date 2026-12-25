@@ -36,11 +36,11 @@ SYMBOLS = [
 ]
 
 CATEGORY = "linear"
-LEVERAGE = 12
+LEVERAGE = 14
 MAX_POSITIONS = 3
 MIN_TRADE_NOTIONAL = 10.0
 POSITION_MARGIN_USDT = 7.0
-DAILY_LOSS_LIMIT = 10.0
+DAILY_LOSS_LIMIT = 14.0
 START_BALANCE = 10000.0
 RISK_PER_TRADE = 5.0
 MAX_EQUITY_EXPOSURE = 4.0
@@ -1489,9 +1489,9 @@ def get_btc_market_context():
     """
     BTC is a market-direction filter only; BTC is never traded.
 
-    Use a weighted 5-minute direction score instead of requiring the
-    complete EMA9/EMA21/EMA50 stack and RSI to agree. The old all-or-nothing
-    rule labelled normal early trends NEUTRAL too often.
+    BULLISH requires RSI6 > 55 and three consecutive completed green
+    5-minute candles. BEARISH requires RSI6 < 45 and three consecutive
+    completed red 5-minute candles. All other combinations are NEUTRAL.
     """
 
     try:
@@ -1499,22 +1499,22 @@ def get_btc_market_context():
         five = analyze_candles(candles)
         live_price = get_price("BTCUSDT")
 
-        bullish_score = (
-            (2 if five["ema9"] > five["ema21"] else 0)
-            + (2 if live_price > five["ema21"] else 0)
-            + (1 if five["ema21"] > five["ema50"] else 0)
-            + (1 if five["rsi6"] >= 50 else 0)
+        last_three = candles[-3:]
+        three_up = (
+            len(last_three) == 3
+            and all(candle["close"] > candle["open"] for candle in last_three)
         )
-        bearish_score = (
-            (2 if five["ema9"] < five["ema21"] else 0)
-            + (2 if live_price < five["ema21"] else 0)
-            + (1 if five["ema21"] < five["ema50"] else 0)
-            + (1 if five["rsi6"] <= 50 else 0)
+        three_down = (
+            len(last_three) == 3
+            and all(candle["close"] < candle["open"] for candle in last_three)
         )
 
-        if bullish_score >= 3 and bullish_score > bearish_score:
+        bullish_score = 1 if five["rsi6"] > 55 and three_up else 0
+        bearish_score = 1 if five["rsi6"] < 45 and three_down else 0
+
+        if bullish_score:
             direction = "BULLISH"
-        elif bearish_score >= 3 and bearish_score > bullish_score:
+        elif bearish_score:
             direction = "BEARISH"
         else:
             direction = "NEUTRAL"
