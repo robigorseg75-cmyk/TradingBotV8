@@ -25,7 +25,7 @@ from pybit.unified_trading import HTTP
 # CORRECTED CLOSED PNL | CLOSED TRADE RECOVERY
 # CORRECTED WILDER INDICATORS | 5M ONLY
 # LIVE MOMENTUM SCORE | RSI6 ENTRY LOGIC
-# BTC 5M MARKET DIRECTION FILTER
+# BTC 5M DIRECTION SCORE BONUS ONLY
 # ============================================================
 
 VERSION = "16.12-LIVE-PER-COIN-REVERSAL-PROTECTION"
@@ -36,14 +36,14 @@ SYMBOLS = [
 ]
 
 CATEGORY = "linear"
-LEVERAGE = 14
+LEVERAGE = 12
 MAX_POSITIONS = 3
-MIN_TRADE_NOTIONAL = 10.0
+MIN_TRADE_NOTIONAL = 6.0
 POSITION_MARGIN_USDT = 7.0
-DAILY_LOSS_LIMIT = 10.0
-START_BALANCE = 100.0
-RISK_PER_TRADE = 5.0
-MAX_EQUITY_EXPOSURE = 4.0
+DAILY_LOSS_LIMIT = 14.0
+START_BALANCE = 10000.0
+RISK_PER_TRADE = 3.0
+MAX_EQUITY_EXPOSURE = 1.4
 
 SCAN_SECONDS = 20
 ENTRY_SCORE = 47
@@ -51,13 +51,13 @@ ENTRY_SCORE_GAP = 6
 THREE_CANDLE_ENTRY_SCORE = 58
 CANDLE_INTERVAL = "5"
 
-LONG_RSI_MIN = 55
+LONG_RSI_MIN = 50
 LONG_RSI_MAX = 80
 SHORT_RSI_MIN = 20
 SHORT_RSI_MAX = 45
 
-STOP_LOSS_PERCENT = 0.005
-TAKE_PROFIT_PERCENT = 0.010
+STOP_LOSS_PERCENT = 0.012
+TAKE_PROFIT_PERCENT = 0.015
 COOLDOWN_SECONDS = 60
 FEE_RATE = 0.00055
 PAPER_TRADING = False
@@ -78,9 +78,10 @@ MOMENTUM_EXHAUSTION_EMA9_DISTANCE_ATR = 0.90
 MOMENTUM_EXHAUSTION_LONG_RSI6 = 78.0
 MOMENTUM_EXHAUSTION_SHORT_RSI6 = 22.0
 
-# BTC direction score adjustment (entry scoring only).
-BTC_DIRECTION_BONUS = 8
-BTC_OPPOSITE_REDUCTION = 4
+# BTC is a score modifier only: add 10 points to the matching side.
+# It never subtracts points from the opposite side or blocks an entry.
+BTC_DIRECTION_BONUS = 10
+BTC_OPPOSITE_REDUCTION = 0
 
 # Per-coin reversal protection uses completed 5-minute candles only.
 # A reversal is confirmed only when three consecutive candles point the
@@ -1487,7 +1488,7 @@ def analyze_candles(candles):
 
 def get_btc_market_context():
     """
-    BTC is a market-direction filter only; BTC is never traded.
+    BTC is a score modifier only; BTC is never traded.
 
     BULLISH requires RSI6 > 55 and three consecutive completed green
     5-minute candles. BEARISH requires RSI6 < 45 and three consecutive
@@ -1550,16 +1551,6 @@ def get_btc_market_context():
             "data_error": str(error)[:180]
         }
 
-
-def btc_entry_block_reason(btc_direction, side):
-    """Strict BTC market-direction gate for every new altcoin entry."""
-    if btc_direction == "BULLISH" and side == "SHORT":
-        return "BLOCKED: BTC is BULLISH; SHORT entries are disabled"
-    if btc_direction == "BEARISH" and side == "LONG":
-        return "BLOCKED: BTC is BEARISH; LONG entries are disabled"
-    if btc_direction != "BULLISH" and btc_direction != "BEARISH":
-        return "BLOCKED: BTC direction is NEUTRAL or unavailable; waiting"
-    return None
 
 
 # ============================================================
@@ -1785,24 +1776,17 @@ def calculate_signal(
         short_score += abs(news_bias)
         long_score = max(0, long_score - abs(news_bias) * 0.5)
 
-    # BTC direction influence:
-    # BTC bullish favours LONG and reduces SHORT score.
-    # BTC bearish favours SHORT and reduces LONG score.
-    # Neutral BTC leaves normal altcoin scores unchanged.
+    # BTC is a bonus only, never a gate or penalty.
+    # Bullish BTC adds 10 points to LONG; bearish BTC adds 10 to SHORT.
+    # Neutral/unavailable BTC leaves both coin scores unchanged.
     btc_score_adjustment = 0
 
     if btc_direction == "BULLISH":
         long_score += BTC_DIRECTION_BONUS
-        short_score = max(
-            0, short_score - BTC_OPPOSITE_REDUCTION
-        )
         btc_score_adjustment = BTC_DIRECTION_BONUS
 
     elif btc_direction == "BEARISH":
         short_score += BTC_DIRECTION_BONUS
-        long_score = max(
-            0, long_score - BTC_OPPOSITE_REDUCTION
-        )
         btc_score_adjustment = -BTC_DIRECTION_BONUS
 
     long_score = int(clamp(round(long_score), 0, 100))
@@ -2376,13 +2360,7 @@ def open_live_position(
     if private_api is None:
         return False, "Bybit private API is not configured"
 
-    # Final fail-safe immediately before any live order is submitted.
-    with lock:
-        btc_direction = state.get("btc_market", {}).get("direction", "NEUTRAL")
-    btc_block_reason = btc_entry_block_reason(btc_direction, side)
-    if btc_block_reason:
-        return False, btc_block_reason
-
+    # BTC never blocks an otherwise valid coin entry.
     block_reason = get_entry_block_reason(symbol, side, price)
 
     if block_reason:
@@ -3091,16 +3069,8 @@ def scan_symbol(symbol, btc_context=None):
         news_bias
     )
 
-    # Strict BTC master filter: only trade in BTC's direction.
-    # NEUTRAL or missing BTC data blocks all new entries.
-    if signal["signal"] in ("LONG", "SHORT"):
-        btc_block_reason = btc_entry_block_reason(
-            btc_context.get("direction", "NEUTRAL"),
-            signal["signal"]
-        )
-        if btc_block_reason:
-            signal["signal"] = "WAIT"
-            signal["entry_reason"] = btc_block_reason
+    # BTC is applied only as a score bonus inside calculate_signal().
+    # It never blocks LONG/SHORT signals, including when BTC is NEUTRAL.
 
     trend = (
         "BULLISH"
@@ -3442,7 +3412,7 @@ th{color:#9bb0ce}
 <body>
 
 <h1>COINSENTRA AI</h1>
-<div class="small">TRADING BRAIN V16.11 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC DIRECTION FILTER | MAX 3 POSITIONS</div>
+<div class="small">TRADING BRAIN V16.11 | BYBIT MAINNET | LIVE HEDGE MODE | 12X LEVERAGE | 5M INDICATORS | BTC +10 SCORE BONUS ONLY | MAX 3 POSITIONS</div>
 
 <div class="grid">
 <div class="card">Wallet Balance<div class="big" id="balance">$0.00</div></div>
@@ -3552,7 +3522,7 @@ th{color:#9bb0ce}
 <div class="card small">
 Version 16.12 LIVE NEWS | 12x leverage | Per-coin 5m reversal protection | Corrected Wilder RSI, ATR and ADX<br>
 5-minute candles only | Per-coin reversal: 3 completed candles + EMA9/21 + RSI6<br>
-BTC direction is a score modifier only; each coin controls its own 5m reversal protection<br>
+BTC adds +10 score to matching direction only; neutral BTC never blocks entries<br>
 Live momentum + news score refreshed on 20-second scan; RSS refresh every 4 minutes<br>
 Early entry: EMA9/EMA21 + live price + RSI6 + score 50, 8-point score lead<br>Three-candle confirmation remains as an alternate entry<br>
 Patterns: Engulfing, Hammer, Shooting Star, Morning/Evening Star, Three Soldiers/Crows, Doji, Wicks<br>
